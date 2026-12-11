@@ -1328,6 +1328,24 @@ impl<'a> GitHubActionsResolver<'a> {
         result
     }
 
+    fn next_collection_page(
+        headers: &reqwest::header::HeaderMap,
+        page: u64,
+        collection: &str,
+    ) -> Result<Option<u64>, ActionsError> {
+        let next = next_page_from_link_header(headers)
+            .and_then(|next| validate_next_page(page, next))
+            .map_err(|_| {
+                ActionsError(format!(
+                    "GitHub Actions returned an invalid {collection} Link header"
+                ))
+            })?;
+        if next.is_some_and(|page| page > MAX_PAGES) {
+            return Err(ActionsError::limit("pagination page"));
+        }
+        Ok(next)
+    }
+
     async fn fetch_workflow_run(
         &mut self,
         suite_id: u64,
@@ -1337,6 +1355,11 @@ impl<'a> GitHubActionsResolver<'a> {
             self.adapter.api_base(),
             GitHubAdapter::repo_path(self.repository)
         );
+        let allowance = self
+            .limits
+            .workflow_runs
+            .checked_sub(self.budget.workflow_runs)
+            .ok_or_else(|| ActionsError::limit("workflow-run record"))?;
         let mut page = 1_u64;
         let mut expected_total = None;
         let mut ids = HashSet::new();
@@ -1360,23 +1383,32 @@ impl<'a> GitHubActionsResolver<'a> {
                     &format!("workflow-run lookup for suite {suite_id}"),
                 )
                 .await?;
-            if usize::try_from(wrapper.total_count).map_or(true, |total| {
-                total > self.limits.workflow_runs.saturating_sub(runs.len())
-            }) {
-                return Err(ActionsError::limit("workflow-run record"));
-            }
             Self::checked_charge(
                 &mut self.budget.workflow_runs,
                 wrapper.workflow_runs.len(),
                 self.limits.workflow_runs,
                 "workflow-run record",
             )?;
-            if expected_total.is_some_and(|total| total != wrapper.total_count) {
+            let total = usize::try_from(wrapper.total_count)
+                .map_err(|_| ActionsError::limit("workflow-run record"))?;
+            if total > allowance {
+                return Err(ActionsError::limit("workflow-run record"));
+            }
+            if expected_total.is_some_and(|expected| expected != total) {
                 return Err(ActionsError(
                     "GitHub Actions changed workflow-run total_count between pages".to_string(),
                 ));
             }
-            expected_total.get_or_insert(wrapper.total_count);
+            expected_total.get_or_insert(total);
+            if runs
+                .len()
+                .checked_add(wrapper.workflow_runs.len())
+                .is_none_or(|count| count > total)
+            {
+                return Err(ActionsError(
+                    "GitHub Actions exceeded the declared workflow-run total_count".to_string(),
+                ));
+            }
             for run in &wrapper.workflow_runs {
                 if !ids.insert(run.id) {
                     return Err(ActionsError(
@@ -1390,20 +1422,12 @@ impl<'a> GitHubActionsResolver<'a> {
                 }
             }
             runs.extend(wrapper.workflow_runs);
-            let next = next_page_from_link_header(&headers).map_err(|_| {
-                ActionsError(
-                    "GitHub Actions returned an invalid workflow-run Link header".to_string(),
-                )
-            })?;
-            let next = validate_next_page(page, next).map_err(|_| {
-                ActionsError(
-                    "GitHub Actions returned a non-monotonic workflow-run Link header".to_string(),
-                )
-            })?;
-            let Some(next) = next else { break };
+            let Some(next) = Self::next_collection_page(&headers, page, "workflow-run")? else {
+                break;
+            };
             page = next;
         }
-        if u64::try_from(runs.len()).ok() != expected_total {
+        if Some(runs.len()) != expected_total {
             return Err(ActionsError(
                 "GitHub Actions returned an incomplete workflow-run collection".to_string(),
             ));
@@ -1445,6 +1469,11 @@ impl<'a> GitHubActionsResolver<'a> {
             run.id,
             run.run_attempt
         );
+        let allowance = self
+            .limits
+            .workflow_jobs
+            .checked_sub(self.budget.workflow_jobs)
+            .ok_or_else(|| ActionsError::limit("workflow-job record"))?;
         let mut page = 1_u64;
         let mut expected_total = None;
         let mut ids = HashSet::new();
@@ -1466,11 +1495,6 @@ impl<'a> GitHubActionsResolver<'a> {
                     &format!("job lookup for run {} attempt {}", run.id, run.run_attempt),
                 )
                 .await?;
-            if usize::try_from(wrapper.total_count).map_or(true, |total| {
-                total > self.limits.workflow_jobs.saturating_sub(jobs.len())
-            }) {
-                return Err(ActionsError::limit("workflow-job record"));
-            }
             Self::checked_charge(
                 &mut self.budget.workflow_jobs,
                 wrapper.jobs.len(),
@@ -1488,12 +1512,26 @@ impl<'a> GitHubActionsResolver<'a> {
                 self.limits.job_steps,
                 "job-step record",
             )?;
-            if expected_total.is_some_and(|total| total != wrapper.total_count) {
+            let total = usize::try_from(wrapper.total_count)
+                .map_err(|_| ActionsError::limit("workflow-job record"))?;
+            if total > allowance {
+                return Err(ActionsError::limit("workflow-job record"));
+            }
+            if expected_total.is_some_and(|expected| expected != total) {
                 return Err(ActionsError(
                     "GitHub Actions changed workflow-job total_count between pages".to_string(),
                 ));
             }
-            expected_total.get_or_insert(wrapper.total_count);
+            expected_total.get_or_insert(total);
+            if jobs
+                .len()
+                .checked_add(wrapper.jobs.len())
+                .is_none_or(|count| count > total)
+            {
+                return Err(ActionsError(
+                    "GitHub Actions exceeded the declared workflow-job total_count".to_string(),
+                ));
+            }
             for job in &wrapper.jobs {
                 if !ids.insert(job.id) {
                     return Err(ActionsError(
@@ -1508,20 +1546,12 @@ impl<'a> GitHubActionsResolver<'a> {
                 }
             }
             jobs.extend(wrapper.jobs);
-            let next = next_page_from_link_header(&headers).map_err(|_| {
-                ActionsError(
-                    "GitHub Actions returned an invalid workflow-job Link header".to_string(),
-                )
-            })?;
-            let next = validate_next_page(page, next).map_err(|_| {
-                ActionsError(
-                    "GitHub Actions returned a non-monotonic workflow-job Link header".to_string(),
-                )
-            })?;
-            let Some(next) = next else { break };
+            let Some(next) = Self::next_collection_page(&headers, page, "workflow-job")? else {
+                break;
+            };
             page = next;
         }
-        if u64::try_from(jobs.len()).ok() != expected_total {
+        if Some(jobs.len()) != expected_total {
             return Err(ActionsError(
                 "GitHub Actions returned an incomplete workflow-job collection".to_string(),
             ));
@@ -5460,20 +5490,28 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             &repository,
             "head-sha",
             &credential,
-            GitHubActionsResolutionLimits::default(),
+            GitHubActionsResolutionLimits {
+                workflow_jobs: 2,
+                ..GitHubActionsResolutionLimits::default()
+            },
         )
         .expect("resolver");
-        let jobs = resolver
-            .workflow_jobs(&GitHubWorkflowRun {
-                id: 100,
-                check_suite_id: 9,
-                head_sha: "head-sha".to_string(),
-                run_attempt: 2,
-                html_url: "https://github.example/actions/runs/100".to_string(),
-            })
-            .await
-            .expect("paginated jobs");
+        let run = GitHubWorkflowRun {
+            id: 100,
+            check_suite_id: 9,
+            head_sha: "head-sha".to_string(),
+            run_attempt: 2,
+            html_url: "https://github.example/actions/runs/100".to_string(),
+        };
+        let jobs = resolver.workflow_jobs(&run).await.expect("paginated jobs");
         assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(resolver.budget.workflow_jobs, 2);
+        assert!(Arc::ptr_eq(
+            &resolver.workflow_jobs(&run).await.expect("cached jobs"),
+            &jobs
+        ));
+        assert_eq!(resolver.budget.workflow_jobs, 2);
+        assert_eq!(resolver.budget.api_requests, 2);
 
         let error = resolver
             .workflow_jobs(&GitHubWorkflowRun {
