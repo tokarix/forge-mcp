@@ -1574,22 +1574,55 @@ impl<'a> GitHubActionsResolver<'a> {
                 "GitHub Actions job check_run_url is outside the configured API origin".to_string(),
             ));
         }
-        let expected_prefix = format!(
-            "{}/repos/{}/check-runs/",
-            api.path().trim_end_matches('/'),
-            GitHubAdapter::repo_path(self.repository)
-        );
-        let id = url.path().strip_prefix(&expected_prefix).ok_or_else(|| {
+        let invalid_path = || {
             ActionsError("GitHub Actions job contains an unexpected check_run_url path".to_string())
-        })?;
-        if id.is_empty() || id.contains('/') || url.query().is_some() || url.fragment().is_some() {
-            return Err(ActionsError(
-                "GitHub Actions job contains an unexpected check_run_url path".to_string(),
-            ));
+        };
+        // URL parsing can normalize dot segments, backslashes and whitespace.
+        // Match the exact path supplied by GitHub as well as the parsed origin.
+        let (authority, raw_path) = value
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .ok_or_else(invalid_path)?;
+        if authority.contains('@')
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == b' ')
+            || value.contains('\\')
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path().strip_prefix('/') != Some(raw_path)
+        {
+            return Err(invalid_path());
         }
-        id.parse().map_err(|_| {
-            ActionsError("GitHub Actions job contains a non-numeric check-run ID".to_string())
-        })
+        let path = url
+            .path()
+            .strip_prefix(api.path().trim_end_matches('/'))
+            .and_then(|path| path.strip_prefix('/'))
+            .ok_or_else(invalid_path)?;
+        let mut segments = path.split('/');
+        let (Some("repos"), Some(owner), Some(repo), Some("check-runs"), Some(id), None) = (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        ) else {
+            return Err(invalid_path());
+        };
+        if !owner.eq_ignore_ascii_case(&self.repository.owner)
+            || !repo.eq_ignore_ascii_case(&self.repository.name)
+            || path.contains('%')
+        {
+            return Err(invalid_path());
+        }
+        id.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| id.parse::<u64>().ok().filter(|id| *id > 0))
+            .flatten()
+            .ok_or_else(|| {
+                ActionsError("GitHub Actions job contains an invalid check-run ID".to_string())
+            })
     }
 
     async fn job_log(&mut self, job_id: u64) -> Result<Arc<domain::CiLogExcerpt>, ActionsError> {
@@ -4225,16 +4258,35 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         assert_eq!(
             resolver
                 .check_run_id_from_job_url(
-                    "https://ghe.example/api/v3/repos/org/repo/check-runs/42",
+                    "https://ghe.example:443/api/v3/repos/Org/Repo/check-runs/42",
                 )
                 .expect("enterprise check-run URL"),
             42
         );
-        assert!(
-            resolver
-                .check_run_id_from_job_url("https://ghe.example/repos/org/repo/check-runs/42")
-                .is_err()
-        );
+        for url in [
+            "https://ghe.example/repos/Org/Repo/check-runs/42",
+            "https://ghe.example/api/V3/repos/Org/Repo/check-runs/42",
+            "https://ghe.example/api/v30/repos/Org/Repo/check-runs/42",
+            "https://ghe.example/api/v3/Repos/Org/Repo/check-runs/42",
+            "https://ghe.example/api/v3/repos/other/Repo/check-runs/42",
+            "https://ghe.example/api/v3/repos/Org/other/check-runs/42",
+            "https://ghe.example/api/v3/repos/Org%2FRepo/check-runs/42",
+            "https://ghe.example/api/v3/repos/Org/Repo/Check-runs/42",
+            "https://ghe.example/api/v3/repos/Org/Repo/check-runs/42/extra",
+            "https://ghe.example/api/v3/repos/Org/Repo/check-runs/42?x",
+            "https://ghe.example/api/v3/repos/Org/Repo/check-runs/42#x",
+            "https://ghe.example/api/v3/repos/Org/Repo/check-runs/+42",
+            "https://ghe.example/api/v3/repos/Org/Repo/check-runs/0",
+            "https://ghe.example/api/v3/repos/Org/Repo/check-runs/18446744073709551616",
+            "https://ghe.example/api/other/../v3/repos/Org/Repo/check-runs/42",
+            "https://user:password@ghe.example/api/v3/repos/Org/Repo/check-runs/42",
+            "https://@ghe.example/api/v3/repos/Org/Repo/check-runs/42",
+            "https://ghe.example:8443/api/v3/repos/Org/Repo/check-runs/42",
+            "https://other.example/api/v3/repos/Org/Repo/check-runs/42",
+            "http://ghe.example/api/v3/repos/Org/Repo/check-runs/42",
+        ] {
+            assert!(resolver.check_run_id_from_job_url(url).is_err(), "{url}");
+        }
     }
 
     fn pull_json(number: u64) -> serde_json::Value {
