@@ -1,5 +1,8 @@
 //! Verified GitHub Actions job selection and strict retained-output cursors.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use domain::{
     CiJobLogIdentity, CiJobLogSelector, CiJobLogStatus, CiLogStart, CiStepLogOptions,
@@ -8,11 +11,74 @@ use domain::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{ActionsError, GitHubActionsResolver, GitHubWorkflowJob, Url};
+use super::{
+    ActionsError, GitHubActionsResolutionLimits, GitHubActionsResolver, GitHubWorkflowJob,
+    SignedJobLogLocation, Url,
+};
+use crate::ForgeError;
 use crate::ci_log_text::CanonicalText;
 
 const PROFILE: &str = "github-actions-job-log-v1";
 const RESPONSE_CAP: usize = 512 * 1024;
+
+const SELECTED_RAW_BYTES: usize = 16 * 1024 * 1024;
+const SELECTED_CANONICAL_BYTES: usize = 16 * 1024 * 1024;
+const SELECTED_BUILDERS: usize = 2;
+
+#[derive(Clone, Copy)]
+pub(super) struct SelectedJobLimits {
+    pub(super) raw_bytes: usize,
+    pub(super) canonical_bytes: usize,
+}
+
+impl Default for SelectedJobLimits {
+    fn default() -> Self {
+        Self {
+            raw_bytes: SELECTED_RAW_BYTES,
+            canonical_bytes: SELECTED_CANONICAL_BYTES,
+        }
+    }
+}
+
+impl SelectedJobLimits {
+    pub(super) fn resolution(self) -> Result<GitHubActionsResolutionLimits, ForgeError> {
+        if self.canonical_bytes == 0
+            || self.canonical_bytes > SELECTED_CANONICAL_BYTES
+            || self.raw_bytes > SELECTED_RAW_BYTES
+        {
+            return Err(ForgeError::InvalidPayload(
+                "Invalid GitHub Actions selected job log byte limits".into(),
+            ));
+        }
+        GitHubActionsResolutionLimits {
+            log_downloads: 1,
+            log_bytes: self.raw_bytes,
+            log_total_bytes: self.raw_bytes,
+            ..GitHubActionsResolutionLimits::default()
+        }
+        .validate()
+    }
+}
+
+pub(super) fn builders() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(SELECTED_BUILDERS))
+}
+
+pub(super) fn deadline_exceeded() -> ActionsError {
+    ActionsError(
+        "GitHub Actions job log deadline expired. Retry the request".into(),
+        CiJobLogStatus::RetrievalLimit,
+    )
+}
+
+fn byte_limit(stage: &str, bytes: usize) -> ActionsError {
+    ActionsError(
+        format!(
+            "GitHub Actions job log exceeded the {stage} limit of {bytes} bytes. Inspect the job directly in GitHub or reduce generated output"
+        ),
+        CiJobLogStatus::RetrievalLimit,
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,11 +312,12 @@ impl GitHubActionsResolver<'_> {
         &mut self,
         selector: CiJobLogSelector,
         options: &CiStepLogOptions,
+        limits: SelectedJobLimits,
     ) -> Result<RepositoryCiJobLogs, ActionsError> {
         let cursor = options
             .cursor
             .as_deref()
-            .map(|input| Cursor::parse(input, self.limits.log_bytes))
+            .map(|input| Cursor::parse(input, limits.canonical_bytes))
             .transpose()?;
         let jobs = self
             .workflow_jobs(selector.run_id, selector.run_attempt)
@@ -274,8 +341,7 @@ impl GitHubActionsResolver<'_> {
             ));
         }
         let identity = verified_identity(selector, job)?;
-        let result = self.read_snapshot(&identity, options, cursor).await;
-        self.remaining()?;
+        let result = self.read_snapshot(&identity, options, cursor, limits).await;
         Ok(match result {
             Ok(page) => page,
             Err(error) => {
@@ -307,6 +373,7 @@ impl GitHubActionsResolver<'_> {
         identity: &CiJobLogIdentity,
         options: &CiStepLogOptions,
         cursor: Option<Cursor>,
+        limits: SelectedJobLimits,
     ) -> Result<RepositoryCiJobLogs, ActionsError> {
         let api = Url::parse(self.adapter.api_base()).map_err(|_| {
             ActionsError::inconsistent("Invalid configured GitHub API origin".into())
@@ -331,21 +398,101 @@ impl GitHubActionsResolver<'_> {
                 CiJobLogStatus::BindingMismatch,
             ));
         }
-        let (raw, canonical) = self.fetch_job_log_body(identity.selector.job_id).await?;
+        let job_id = identity.selector.job_id;
+        let location = self.lookup_job_log(job_id).await?;
+        let permit = tokio::time::timeout_at(
+            self.budget.deadline.into(),
+            Arc::clone(&self.adapter.selected_log_builders).acquire_owned(),
+        )
+        .await
+        .map_err(|_| deadline_exceeded())?
+        .map_err(|_| {
+            ActionsError(
+                "GitHub Actions job log processing capacity is unavailable. Retry the request"
+                    .into(),
+                CiJobLogStatus::RetrievalLimit,
+            )
+        })?;
+        let response = self
+            .request_signed_job_log(job_id, location.url.clone())
+            .await?;
+        let bytes = self
+            .read_signed_job_log(job_id, response, |limit| byte_limit("raw download", limit))
+            .await?;
+        let deadline = self.budget.deadline;
+        let token = self.token.clone();
+        let configured = self.adapter.config.token.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Snapshot::build(
+                bytes,
+                job_id,
+                binding,
+                &location,
+                &[token, configured],
+                limits,
+                deadline,
+            )
+        });
+        let snapshot = tokio::time::timeout_at(deadline.into(), worker)
+            .await
+            .map_err(|_| deadline_exceeded())?
+            .map_err(|_| ActionsError::download(format!(
+                "GitHub Actions could not process the retained log for job {job_id}. Retry the request"
+            )))??;
+        let page = snapshot.page(identity.clone(), options, cursor)?;
+        check_deadline(deadline)?;
+        Ok(page)
+    }
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), ActionsError> {
+    if Instant::now() >= deadline {
+        return Err(deadline_exceeded());
+    }
+    Ok(())
+}
+
+impl Snapshot {
+    fn build(
+        bytes: Vec<u8>,
+        job_id: u64,
+        binding: String,
+        location: &SignedJobLogLocation,
+        tokens: &[Option<String>; 2],
+        limits: SelectedJobLimits,
+        deadline: Instant,
+    ) -> Result<Self, ActionsError> {
+        let [effective, configured] = tokens;
+        let canonical = GitHubActionsResolver::canonical_job_log(
+            &bytes,
+            job_id,
+            &[
+                effective.as_deref().unwrap_or_default(),
+                configured.as_deref().unwrap_or_default(),
+                &location.original,
+                location.url.as_str(),
+            ],
+            limits.canonical_bytes,
+            || check_deadline(deadline),
+            || byte_limit("canonical UTF-8", limits.canonical_bytes),
+        )?;
         let mut hash = Sha256::new();
-        hash.update(raw);
+        hash.update(Sha256::digest(&bytes));
+        drop(bytes);
         hash.update(Sha256::digest(canonical.text.as_bytes()));
         // Bind page boundaries even when literal redaction markers are present.
         for span in &canonical.redactions {
+            check_deadline(deadline)?;
             hash.update(span.start.to_be_bytes());
             hash.update(span.end.to_be_bytes());
         }
-        Snapshot {
+        check_deadline(deadline)?;
+        Ok(Self {
             canonical,
             binding,
             id: BASE64_URL_SAFE_NO_PAD.encode(hash.finalize()),
-        }
-        .page(identity.clone(), options, cursor)
+        })
     }
 }
 
@@ -425,6 +572,24 @@ mod tests {
             .expect("tiny result");
         assert_eq!(tiny.minimum_page_bytes, Some(4));
         assert!(tiny.text.is_none() && tiny.next_cursor.is_none());
+    }
+
+    #[test]
+    fn cursor_parsing_uses_selected_canonical_ceiling() {
+        let source = snapshot("content");
+        let limits = SelectedJobLimits::default();
+        for offset in [524_289, 2 * 1024 * 1024 + 1, limits.canonical_bytes] {
+            let token = Cursor::encode(&source.binding, &source.id, offset).expect("token");
+            assert_eq!(
+                Cursor::parse(&token, limits.canonical_bytes)
+                    .expect("cursor")
+                    .offset,
+                offset
+            );
+        }
+        let token =
+            Cursor::encode(&source.binding, &source.id, limits.canonical_bytes + 1).expect("token");
+        assert!(Cursor::parse(&token, limits.canonical_bytes).is_err());
     }
 
     #[test]

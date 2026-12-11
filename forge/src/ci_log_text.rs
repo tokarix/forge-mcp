@@ -2,6 +2,9 @@
 
 use std::ops::Range;
 
+const REPLACEMENT: &str = "[REDACTED]";
+const SCAN_BYTES: usize = 4 * 1024;
+
 /// Canonical stream with explicit loss and indivisible replacement boundaries.
 #[derive(Debug)]
 pub struct CanonicalText {
@@ -28,15 +31,36 @@ pub(crate) fn redact<E>(
         redactions: Vec::new(),
         lossy,
     };
+    let mut first_bytes = [false; 256];
+    for secret in &policy {
+        first_bytes[usize::from(secret.as_bytes()[0])] = true;
+    }
     let mut offset = 0;
+    let mut scan_end = 0;
     while offset < decoded.len() {
-        check_deadline()?;
+        if offset >= scan_end {
+            check_deadline()?;
+            scan_end = offset.saturating_add(SCAN_BYTES).min(decoded.len());
+            while !decoded.is_char_boundary(scan_end) {
+                scan_end -= 1;
+            }
+        }
         let suffix = &decoded[offset..];
-        let secret = policy.iter().find(|s| suffix.starts_with(**s));
+        let ordinary = decoded.as_bytes()[offset..scan_end]
+            .iter()
+            .position(|&byte| first_bytes[usize::from(byte)])
+            .unwrap_or(scan_end - offset);
+        let secret = (ordinary == 0)
+            .then(|| policy.iter().find(|s| suffix.starts_with(**s)))
+            .flatten();
         let (piece, consumed) = if let Some(secret) = secret {
-            ("[REDACTED]", secret.len())
+            (REPLACEMENT, secret.len())
         } else {
-            let n = suffix.chars().next().map_or(0, char::len_utf8);
+            let n = if ordinary > 0 {
+                ordinary
+            } else {
+                suffix.chars().next().map_or(0, char::len_utf8)
+            };
             (&suffix[..n], n)
         };
         let end = canonical
@@ -48,13 +72,28 @@ pub(crate) fn redact<E>(
             return Err(limit());
         }
         if secret.is_some() {
-            canonical.redactions.try_reserve(1).map_err(|_| limit())?;
-            canonical.redactions.push(canonical.text.len()..end);
+            let spans = &mut canonical.redactions;
+            if spans.len() == spans.capacity() {
+                let capacity = spans
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(1)
+                    .min(maximum / REPLACEMENT.len());
+                spans
+                    .try_reserve_exact(capacity - spans.len())
+                    .map_err(|_| limit())?;
+            }
+            spans.push(canonical.text.len()..end);
         }
-        canonical
-            .text
-            .try_reserve(piece.len())
-            .map_err(|_| limit())?;
+        if end > canonical.text.capacity() {
+            let capacity = end
+                .max(canonical.text.capacity().saturating_mul(2))
+                .min(maximum);
+            canonical
+                .text
+                .try_reserve_exact(capacity - canonical.text.len())
+                .map_err(|_| limit())?;
+        }
         canonical.text.push_str(piece);
         offset = offset.checked_add(consumed).ok_or_else(&limit)?;
     }

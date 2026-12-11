@@ -202,12 +202,16 @@ async fn baseline_initialization_and_catalog() {
             .iter()
             .find(|tool| tool["name"] == "get_repository_ci_job_logs")
             .expect("GitHub Actions job log tool");
-        assert!(
-            jobs["description"]
-                .as_str()
-                .expect("description")
-                .contains("beginning_cursor")
-        );
+        let job_description = jobs["description"].as_str().expect("description");
+        for phrase in [
+            "16 MiB raw",
+            "16 MiB canonical",
+            "beginning_cursor",
+            "next_cursor",
+            "EOF",
+        ] {
+            assert!(job_description.contains(phrase), "missing {phrase}");
+        }
         assert_eq!(
             jobs["inputSchema"]["properties"]["job_id"]["type"],
             "integer"

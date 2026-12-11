@@ -12,10 +12,11 @@ use domain::{
     ReadRepositoryFileResponse, RepositoryMergeSettings, RepositoryRef,
 };
 use hmac::{Hmac, KeyInit, Mac};
+use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING};
 use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 pub use crate::github_app::{GitHubAppConfig, GitHubAppCredential};
 
@@ -186,6 +187,7 @@ pub struct GitHubAdapter {
     fork_pull_client: reqwest::Client,
     config: GitHubConfig,
     managed_app_credentials: Vec<GitHubAppCredential>,
+    selected_log_builders: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -219,6 +221,7 @@ impl GitHubAdapter {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             fork_pull_client: fork_pull::client()?,
+            selected_log_builders: actions_log::builders(),
             config,
             managed_app_credentials: Vec::new(),
         })
@@ -246,6 +249,7 @@ impl GitHubAdapter {
             auth: GitHubAuth::App(managed_credential.clone()),
             client,
             fork_pull_client: fork_pull::client()?,
+            selected_log_builders: actions_log::builders(),
             config,
             managed_app_credentials: vec![managed_credential],
         })
@@ -1194,6 +1198,11 @@ impl CorrelatedActionsJob {
     }
 }
 
+struct SignedJobLogLocation {
+    original: String,
+    url: Url,
+}
+
 struct GitHubActionsResolver<'a> {
     adapter: &'a GitHubAdapter,
     repository: &'a RepositoryRef,
@@ -1247,7 +1256,7 @@ impl<'a> GitHubActionsResolver<'a> {
             .deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| ActionsError::limit("deadline"))
+            .ok_or_else(actions_log::deadline_exceeded)
     }
 
     fn checked_charge(
@@ -1283,12 +1292,10 @@ impl<'a> GitHubActionsResolver<'a> {
             .await
             .map_err(|error| {
                 let sanitized = error.without_url();
-                let failure = if sanitized.is_timeout() {
-                    "timed out"
-                } else {
-                    "failed"
-                };
-                ActionsError::download(format!("GitHub Actions {phase} request {failure}"))
+                if sanitized.is_timeout() {
+                    return actions_log::deadline_exceeded();
+                }
+                ActionsError::download(format!("GitHub Actions {phase} request failed"))
             })
     }
 
@@ -1756,10 +1763,7 @@ impl<'a> GitHubActionsResolver<'a> {
         result
     }
 
-    async fn fetch_job_log_body(
-        &mut self,
-        job_id: u64,
-    ) -> Result<([u8; 32], CanonicalText), ActionsError> {
+    async fn lookup_job_log(&mut self, job_id: u64) -> Result<SignedJobLogLocation, ActionsError> {
         let endpoint = format!(
             "{}/repos/{}/actions/jobs/{job_id}/logs",
             self.adapter.api_base(),
@@ -1813,34 +1817,34 @@ impl<'a> GitHubActionsResolver<'a> {
             ActionsError::inconsistent("configured GitHub API origin is invalid".to_string())
         })?;
         let destination = validate_signed_log_destination(&api, destination, job_id)?;
-        let bytes = self.download_job_log(job_id, destination.clone()).await?;
-        let raw_digest = Sha256::digest(&bytes).into();
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Ok(SignedJobLogLocation {
+            original: location.to_owned(),
+            url: destination,
+        })
+    }
+
+    fn canonical_job_log(
+        bytes: &[u8],
+        job_id: u64,
+        secrets: &[&str],
+        limit: usize,
+        deadline: impl Fn() -> Result<(), ActionsError>,
+        exceeded: impl Fn() -> ActionsError,
+    ) -> Result<CanonicalText, ActionsError> {
+        deadline()?;
+        let text = std::str::from_utf8(bytes).map_err(|_| {
             ActionsError::inconsistent(format!(
                 "GitHub Actions job log for job {job_id} is not valid UTF-8"
             ))
         })?;
-        let canonical = redact(
-            text,
-            false,
-            &[
-                self.token.as_deref().unwrap_or_default(),
-                self.adapter.config.token.as_deref().unwrap_or_default(),
-                location,
-                destination.as_str(),
-            ],
-            self.limits.log_bytes,
-            || self.remaining().map(|_| ()),
-            || ActionsError::limit("redacted log byte or allocation"),
-        )?;
-        Ok((raw_digest, canonical))
+        redact(text, false, secrets, limit, deadline, exceeded)
     }
 
-    async fn download_job_log(
+    async fn request_signed_job_log(
         &mut self,
         job_id: u64,
         destination: Url,
-    ) -> Result<Vec<u8>, ActionsError> {
+    ) -> Result<reqwest::Response, ActionsError> {
         Self::checked_charge(
             &mut self.budget.log_downloads,
             1,
@@ -1850,6 +1854,10 @@ impl<'a> GitHubActionsResolver<'a> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
             .build()
             .map_err(|_| {
                 ActionsError::download(format!(
@@ -1877,15 +1885,22 @@ impl<'a> GitHubActionsResolver<'a> {
         request.headers_mut().remove("x-github-api-version");
         let response = client.execute(request).await.map_err(|error| {
             let sanitized = error.without_url();
-            let failure = if sanitized.is_timeout() {
-                "timed out"
-            } else {
-                "failed"
-            };
+            if sanitized.is_timeout() {
+                return actions_log::deadline_exceeded();
+            }
             ActionsError::download(format!(
-                "GitHub Actions signed job-log request {failure} for job {job_id}"
+                "GitHub Actions signed job-log request failed for job {job_id}"
             ))
         })?;
+        Ok(response)
+    }
+
+    async fn read_signed_job_log(
+        &mut self,
+        job_id: u64,
+        mut response: reqwest::Response,
+        exceeded: impl Fn(usize) -> ActionsError,
+    ) -> Result<Vec<u8>, ActionsError> {
         if response.status().is_redirection() {
             return Err(ActionsError::download(format!(
                 "GitHub Actions signed job-log response redirected for job {job_id} with status {}",
@@ -1898,64 +1913,83 @@ impl<'a> GitHubActionsResolver<'a> {
                 response.status()
             )));
         }
-        self.read_signed_job_log(job_id, response).await
-    }
-
-    async fn read_signed_job_log(
-        &mut self,
-        job_id: u64,
-        mut response: reqwest::Response,
-    ) -> Result<Vec<u8>, ActionsError> {
+        let mut encodings = response.headers().get_all(CONTENT_ENCODING).iter();
+        let mut transfer = response.headers().get_all(TRANSFER_ENCODING).iter();
+        if response.headers().contains_key(CONTENT_RANGE)
+            || transfer.next().is_some_and(|value| {
+                !value.as_bytes().eq_ignore_ascii_case(b"chunked")
+                    || response.headers().contains_key(CONTENT_LENGTH)
+            })
+            || transfer.next().is_some()
+            || encodings
+                .next()
+                .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+            || encodings.next().is_some()
+        {
+            return Err(ActionsError::download(format!(
+                "GitHub Actions signed job-log response for job {job_id} used partial framing or an unexpected encoding"
+            )));
+        }
         let remaining_total = self
             .limits
             .log_total_bytes
             .checked_sub(self.budget.log_bytes)
-            .ok_or_else(|| ActionsError::limit("signed log byte"))?;
+            .ok_or_else(|| exceeded(self.limits.log_total_bytes))?;
         let body_limit = self.limits.log_bytes.min(remaining_total);
-        if response.content_length().is_some_and(|length| {
-            usize::try_from(length).map_or(true, |length| length > body_limit)
-        }) {
-            return Err(ActionsError::limit("signed log byte"));
-        }
+        let declared = response
+            .content_length()
+            .map(|length| {
+                usize::try_from(length)
+                    .ok()
+                    .filter(|&length| length <= body_limit)
+                    .ok_or_else(|| exceeded(body_limit))
+            })
+            .transpose()?;
         let mut bytes = Vec::new();
-        if let Some(length) = response.content_length() {
+        if let Some(length) = declared {
             bytes
-                .try_reserve_exact(usize::try_from(length).unwrap_or(body_limit))
+                .try_reserve_exact(length)
                 .map_err(|_| ActionsError::limit("signed log allocation"))?;
         }
         loop {
             let chunk = tokio::time::timeout(self.remaining()?, response.chunk())
                 .await
-                .map_err(|_| ActionsError::limit("deadline"))?
+                .map_err(|_| actions_log::deadline_exceeded())?
                 .map_err(|error| {
                     let sanitized = error.without_url();
-                    let failure = if sanitized.is_timeout() {
-                        "timed out"
-                    } else {
-                        "failed"
-                    };
+                    if sanitized.is_timeout() {
+                        return actions_log::deadline_exceeded();
+                    }
                     ActionsError::download(format!(
-                        "GitHub Actions signed job-log stream {failure} for job {job_id}"
+                        "GitHub Actions signed job-log stream failed for job {job_id}"
                     ))
                 })?;
             let Some(chunk) = chunk else { break };
             let next_body = bytes
                 .len()
                 .checked_add(chunk.len())
-                .ok_or_else(|| ActionsError::limit("signed log byte"))?;
-            let next_total = self
-                .budget
-                .log_bytes
-                .checked_add(chunk.len())
-                .ok_or_else(|| ActionsError::limit("signed log byte"))?;
-            if next_body > self.limits.log_bytes || next_total > self.limits.log_total_bytes {
-                return Err(ActionsError::limit("signed log byte"));
+                .filter(|&size| size <= body_limit)
+                .ok_or_else(|| exceeded(body_limit))?;
+            Self::checked_charge(
+                &mut self.budget.log_bytes,
+                chunk.len(),
+                self.limits.log_total_bytes,
+                "signed log byte",
+            )?;
+            if next_body > bytes.capacity() {
+                let capacity = next_body
+                    .max(bytes.capacity().saturating_mul(2))
+                    .min(body_limit);
+                bytes
+                    .try_reserve_exact(capacity - bytes.len())
+                    .map_err(|_| ActionsError::limit("signed log allocation"))?;
             }
-            self.budget.log_bytes = next_total;
-            bytes
-                .try_reserve_exact(chunk.len())
-                .map_err(|_| ActionsError::limit("signed log allocation"))?;
             bytes.extend_from_slice(&chunk);
+        }
+        if declared.is_some_and(|length| length != bytes.len()) {
+            return Err(ActionsError::download(format!(
+                "GitHub Actions signed job-log stream was incomplete for job {job_id}"
+            )));
         }
         Ok(bytes)
     }
@@ -1964,7 +1998,26 @@ impl<'a> GitHubActionsResolver<'a> {
         &mut self,
         job_id: u64,
     ) -> Result<Arc<domain::CiLogExcerpt>, ActionsError> {
-        let (_, canonical) = self.fetch_job_log_body(job_id).await?;
+        let location = self.lookup_job_log(job_id).await?;
+        let response = self
+            .request_signed_job_log(job_id, location.url.clone())
+            .await?;
+        let bytes = self
+            .read_signed_job_log(job_id, response, |_| ActionsError::limit("signed log byte"))
+            .await?;
+        let canonical = Self::canonical_job_log(
+            &bytes,
+            job_id,
+            &[
+                self.token.as_deref().unwrap_or_default(),
+                self.adapter.config.token.as_deref().unwrap_or_default(),
+                &location.original,
+                location.url.as_str(),
+            ],
+            self.limits.log_bytes,
+            || self.remaining().map(|_| ()),
+            || ActionsError::limit("redacted log byte or allocation"),
+        )?;
         let text = canonical.text.as_str();
         let mut selected = Vec::new();
         for line in text.lines().rev().filter(|line| !line.trim().is_empty()) {
@@ -2418,15 +2471,11 @@ impl crate::ForgeAdapter for GitHubAdapter {
         options
             .validate()
             .map_err(|message| ForgeError::InvalidPayload(message.into()))?;
-        let mut resolver = GitHubActionsResolver::new(
-            self,
-            repository,
-            None,
-            credential,
-            GitHubActionsResolutionLimits::default(),
-        )?;
+        let limits = actions_log::SelectedJobLimits::default();
+        let mut resolver =
+            GitHubActionsResolver::new(self, repository, None, credential, limits.resolution()?)?;
         Ok(resolver
-            .selected_job_log(selector, &options)
+            .selected_job_log(selector, &options, limits)
             .await
             .unwrap_or_else(|error| {
                 domain::RepositoryCiJobLogs::unavailable(selector, error.1, error.0)
@@ -4369,8 +4418,16 @@ rRwzv5g6zr/Xm2UKcduXYVQs
     }
 
     fn one_shot_http_response(response: Vec<u8>) -> (String, JoinHandle<()>) {
+        one_shot_http_fixture(|_| response)
+    }
+
+    fn one_shot_http_fixture(
+        make_response: impl FnOnce(&str) -> Vec<u8>,
+    ) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind one-shot HTTP fixture");
         let address = listener.local_addr().expect("one-shot fixture address");
+        let url = format!("http://{address}");
+        let response = make_response(&url);
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept one-shot HTTP request");
             let mut request = [0_u8; 4096];
@@ -4379,7 +4436,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
                 .write_all(&response)
                 .expect("write one-shot HTTP response");
         });
-        (format!("http://{address}"), handle)
+        (url, handle)
     }
 
     fn actions_check(id: u64, suite_id: u64, name: &str) -> GitHubCheckRun {
@@ -6276,7 +6333,11 @@ rRwzv5g6zr/Xm2UKcduXYVQs
                     .expect("selection");
             selected.budget.workflow_jobs = earlier;
             let page = selected
-                .selected_job_log(selector, &domain::CiStepLogOptions::default())
+                .selected_job_log(
+                    selector,
+                    &domain::CiStepLogOptions::default(),
+                    actions_log::SelectedJobLimits::default(),
+                )
                 .await;
             if status == CiJobLogStatus::Available {
                 assert_eq!(page.expect("log page").text.as_deref(), Some("warning"));
@@ -6286,6 +6347,318 @@ rRwzv5g6zr/Xm2UKcduXYVQs
                 assert_eq!(page.expect_err("rejected collection").1, status);
             }
         }
+    }
+
+    const SELECTED_JOB: domain::CiJobLogSelector = domain::CiJobLogSelector {
+        run_id: 100,
+        run_attempt: 2,
+        job_id: 201,
+    };
+
+    async fn mount_selected_job(api: &MockServer) {
+        Mock::given(path("/repos/org/repo/actions/runs/100/attempts/2/jobs"))
+            .and(header("authorization", "Bearer user-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1, "jobs": [{
+                    "id": 201, "run_id": 100, "run_attempt": 2, "name": "build",
+                    "status": "completed", "conclusion": "success", "head_sha": "head-sha",
+                    "check_run_url": format!("{}/repos/org/repo/check-runs/42", api.uri())
+                }]
+            })))
+            .mount(api)
+            .await;
+    }
+
+    async fn mount_selected_location(api: &MockServer, location: &str) {
+        Mock::given(path("/repos/org/repo/actions/jobs/201/logs"))
+            .and(header("authorization", "Bearer user-token"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", location))
+            .mount(api)
+            .await;
+    }
+
+    async fn selected_with_limits(
+        api: &MockServer,
+        limits: actions_log::SelectedJobLimits,
+        deadline: Duration,
+    ) -> domain::RepositoryCiJobLogs {
+        let adapter = adapter(&api.uri());
+        let repo = repository();
+        let mut resolver = GitHubActionsResolver::new(
+            &adapter,
+            &repo,
+            None,
+            &credential(),
+            GitHubActionsResolutionLimits {
+                deadline,
+                ..limits.resolution().expect("selected limits")
+            },
+        )
+        .expect("resolver");
+        resolver
+            .selected_job_log(
+                SELECTED_JOB,
+                &domain::CiStepLogOptions {
+                    start: Some(domain::CiLogStart::Tail),
+                    ..Default::default()
+                },
+                limits,
+            )
+            .await
+            .expect("verified job")
+    }
+
+    fn assert_no_selected_output(page: &domain::RepositoryCiJobLogs, status: CiJobLogStatus) {
+        assert_eq!(page.status, status);
+        assert!(page.identity.is_some());
+        assert!(!page.snapshot_complete);
+        assert!(page.text.is_none() && page.byte_offset.is_none());
+        assert!(page.next_cursor.is_none() && page.beginning_cursor.is_none());
+        assert!(
+            !serde_json::to_string(page)
+                .expect("safe envelope")
+                .contains("secret-marker")
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_selected_crosses_failure_excerpt_boundary() {
+        for size in [524_287, 524_288, 524_289] {
+            let api = MockServer::start().await;
+            mount_selected_job(&api).await;
+            mount_selected_location(&api, &format!("{}/body", api.uri())).await;
+            let source = format!("{}final", "x".repeat(size - 5));
+            Mock::given(path("/body"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(source))
+                .expect(2)
+                .mount(&api)
+                .await;
+            let adapter = adapter(&api.uri());
+            let repo = repository();
+            let credential = credential();
+            let page = adapter
+                .get_repository_ci_job_logs(
+                    &repo,
+                    SELECTED_JOB,
+                    domain::CiStepLogOptions {
+                        start: Some(domain::CiLogStart::Tail),
+                        page_bytes: Some(5),
+                        ..Default::default()
+                    },
+                    &credential,
+                )
+                .await
+                .expect("selected log");
+            assert_eq!(page.text.as_deref(), Some("final"));
+            assert_eq!(page.byte_offset, Some(size - 5));
+            assert!(page.snapshot_complete);
+            let mut excerpt = GitHubActionsResolver::new(
+                &adapter,
+                &repo,
+                None,
+                &credential,
+                GitHubActionsResolutionLimits::default(),
+            )
+            .expect("excerpt resolver");
+            let result = excerpt.job_log(SELECTED_JOB.job_id).await;
+            if size > 524_288 {
+                assert_eq!(
+                    result.expect_err("excerpt limit").1,
+                    CiJobLogStatus::RetrievalLimit
+                );
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    fn chunked_log(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for chunk in chunks {
+            write!(response, "{:x}\r\n", chunk.len()).expect("chunk header");
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        response
+    }
+
+    #[tokio::test]
+    async fn actions_selected_enforces_raw_and_canonical_limits() {
+        let cases = [
+            (false, "1234567890123456", 16, Some("1234567890123456"), ""),
+            (true, "1234567890123456", 16, Some("1234567890123456"), ""),
+            (
+                false,
+                "12345678901234567",
+                16,
+                None,
+                "raw download limit of 16 bytes",
+            ),
+            (
+                true,
+                "12345678901234567",
+                16,
+                None,
+                "raw download limit of 16 bytes",
+            ),
+            (false, "USER", 10, Some("[REDACTED]"), ""),
+            (true, "USERa", 10, None, "canonical UTF-8 limit of 10 bytes"),
+        ];
+        for (chunked, source, canonical_bytes, expected, message) in cases {
+            let api = MockServer::start().await;
+            mount_selected_job(&api).await;
+            // USER is shorter than its replacement. Match the exact configured
+            // credential by building the fixture adapter with this token below.
+            let (location, worker) = if chunked {
+                let (url, worker) = one_shot_http_response(chunked_log(&[
+                    &source.as_bytes()[..2],
+                    &source.as_bytes()[2..],
+                ]));
+                (url, Some(worker))
+            } else {
+                Mock::given(path("/body"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(source))
+                    .mount(&api)
+                    .await;
+                (format!("{}/body", api.uri()), None)
+            };
+            mount_selected_location(&api, &location).await;
+            let mut adapter = adapter(&api.uri());
+            adapter.config.token = Some("USER".into());
+            let repo = repository();
+            let limits = actions_log::SelectedJobLimits {
+                raw_bytes: 16,
+                canonical_bytes,
+            };
+            let mut resolver = GitHubActionsResolver::new(
+                &adapter,
+                &repo,
+                None,
+                &credential(),
+                limits.resolution().expect("limits"),
+            )
+            .expect("resolver");
+            let page = resolver
+                .selected_job_log(SELECTED_JOB, &domain::CiStepLogOptions::default(), limits)
+                .await
+                .expect("page");
+            if let Some(text) = expected {
+                assert_eq!(page.text.as_deref(), Some(text));
+                assert!(page.snapshot_complete);
+            } else {
+                assert_no_selected_output(&page, CiJobLogStatus::RetrievalLimit);
+                let error = page.message.expect("reason");
+                assert!(error.contains(message), "{error}");
+                assert!(error.contains("Inspect the job directly in GitHub"));
+            }
+            if let Some(worker) = worker {
+                worker.join().expect("fixture");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_selected_redacts_chunk_splits_and_preserves_canonical_tail() {
+        let (url, worker) = one_shot_http_fixture(|url| {
+            let resource = format!("{url}/signed?signature=location-secret-marker");
+            let original = resource.replacen("http:", "HTTP:", 1);
+            let ending = "🙂".as_bytes();
+            chunked_log(&[
+                b"literal [REDACTED]\r\nuser-",
+                b"token app-",
+                b"token ",
+                &original.as_bytes()[..18],
+                &original.as_bytes()[18..],
+                b" ",
+                &resource.as_bytes()[..20],
+                &resource.as_bytes()[20..],
+                &ending[..1],
+                &ending[1..],
+            ])
+        });
+        let api = MockServer::start().await;
+        mount_selected_job(&api).await;
+        mount_selected_location(
+            &api,
+            &format!("{url}/signed?signature=location-secret-marker").replacen("http:", "HTTP:", 1),
+        )
+        .await;
+        let page = selected_with_limits(
+            &api,
+            actions_log::SelectedJobLimits::default(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            page.text.as_deref(),
+            Some("literal [REDACTED]\r\n[REDACTED] [REDACTED] [REDACTED] [REDACTED]🙂")
+        );
+        assert!(page.snapshot_complete);
+        worker.join().expect("fixture");
+    }
+
+    #[tokio::test]
+    async fn actions_selected_rejects_partial_malformed_and_non_utf8_bodies() {
+        use CiJobLogStatus::{DownloadFailed, InconsistentData, RetrievalLimit};
+
+        for (response, expected) in [
+            (
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\nx"[..],
+                DownloadFailed,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Range: bytes 0-0/2\r\nContent-Length: 1\r\n\r\nx"[..],
+                DownloadFailed,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx"[..],
+                DownloadFailed,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nsecret-marker"[..],
+                DownloadFailed,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nX\r\n"[..],
+                DownloadFailed,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff"[..],
+                InconsistentData,
+            ),
+        ] {
+            let fixture = MockServer::start().await;
+            mount_selected_job(&fixture).await;
+            let (url, worker) = one_shot_http_response(response.to_vec());
+            mount_selected_location(&fixture, &format!("{url}?secret-marker")).await;
+            let page = selected_with_limits(
+                &fixture,
+                actions_log::SelectedJobLimits::default(),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_no_selected_output(&page, expected);
+            worker.join().expect("fixture");
+        }
+
+        let api = MockServer::start().await;
+        mount_selected_job(&api).await;
+        mount_selected_location(&api, &format!("{}/slow", api.uri())).await;
+        Mock::given(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+            .expect(1)
+            .mount(&api)
+            .await;
+        let page = selected_with_limits(
+            &api,
+            actions_log::SelectedJobLimits::default(),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_no_selected_output(&page, RetrievalLimit);
+        assert!(page.message.expect("deadline reason").contains("Retry"));
     }
 
     #[tokio::test]

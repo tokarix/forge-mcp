@@ -1212,9 +1212,15 @@ Pass `beginning_cursor` from a tail page to rewind, or `next_cursor` to
 continue. Omit `start` when passing a cursor. Concatenate page text without
 adding separators. The default window is 16,384 bytes from the beginning,
 and `page_bytes` accepts 1–65,536. A page may report the minimum bytes needed
-to fit a Unicode character or an entire redaction. The log fetch is limited
-to 512 KiB and shares a 30-second budget with source verification. Lookup
-records, requests, JSON bytes, and the serialized page are also bounded.
+to fit a Unicode character or an entire redaction. A selected job log can use
+up to 16 MiB for one complete raw download and 16 MiB of canonical UTF-8 after
+redaction. Source verification, download, and processing share a 30-second
+deadline. The cursor is limited to 4 KiB and the serialized page to 512 KiB.
+Lookup records, requests, and JSON bytes are also bounded. For logs that
+exceed either 16 MiB limit, inspect the job directly in GitHub or reduce
+generated output. A smaller page cannot bypass the download or canonical
+limit. Failure excerpts still use their own 512 KiB per-log and 2 MiB total
+download limits.
 
 Each page re-fetches the retained output. If GitHub appends, replaces, or
 shortens it, restart with a fresh `start: "tail"` or `start: "beginning"`.
