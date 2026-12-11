@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod branch_webhooks;
+mod ci_log_text;
 mod ci_webhooks;
 pub mod github;
 mod github_app;
@@ -763,6 +764,20 @@ pub trait ForgeAdapter: Send + Sync {
         sha: &str,
         credential: &ForgeCredential,
     ) -> Result<domain::CombinedCommitStatus, ForgeError>;
+
+    /// Read one explicitly selected GitHub Actions job log snapshot.
+    ///
+    /// # Errors
+    /// Returns invalid selector/options or adapter configuration errors.
+    async fn get_repository_ci_job_logs(
+        &self,
+        _repository: &RepositoryRef,
+        selector: domain::CiJobLogSelector,
+        _options: domain::CiStepLogOptions,
+        _credential: &ForgeCredential,
+    ) -> Result<domain::RepositoryCiJobLogs, ForgeError> {
+        Ok(domain::RepositoryCiJobLogs::unsupported(selector))
+    }
 
     /// Retrieve an independently snapshotted plain-text step download.
     ///

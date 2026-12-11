@@ -133,12 +133,7 @@ impl Snapshot {
         Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
     }
     fn boundary(&self, offset: usize) -> bool {
-        self.canonical.text.is_char_boundary(offset)
-            && !self
-                .canonical
-                .redactions
-                .iter()
-                .any(|s| s.start < offset && offset < s.end)
+        self.canonical.boundary(offset)
     }
     fn resume(&self, input: &str) -> Result<usize, PageError> {
         if input.is_empty() || input.len() > domain::CI_LOG_MAX_CURSOR_BYTES {
@@ -177,19 +172,7 @@ impl Snapshot {
         Ok(cursor.offset)
     }
     fn minimum(&self, offset: usize) -> usize {
-        self.canonical
-            .redactions
-            .iter()
-            .find(|s| s.start == offset)
-            .map_or_else(
-                || {
-                    self.canonical.text[offset..]
-                        .chars()
-                        .next()
-                        .map_or(0, char::len_utf8)
-                },
-                |s| s.end - s.start,
-            )
+        self.canonical.next_unit_bytes(offset)
     }
     fn start(&self, options: &CiStepLogOptions) -> Result<usize, PageError> {
         let text = &self.canonical.text;

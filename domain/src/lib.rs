@@ -18,6 +18,9 @@ pub use change_request_changes::{BaseBranchChange, ChangeRequestChanges, DraftCh
 mod ci;
 pub use ci::{CiChangeEvent, CiEventDetails, CiEventSource};
 
+mod ci_job_logs;
+pub use ci_job_logs::*;
+
 mod ci_step_log_download;
 pub use ci_step_log_download::*;
 
@@ -1852,6 +1855,18 @@ pub enum ServiceError {
 
 #[async_trait]
 pub trait RepositoryReadService: Send + Sync {
+    /// Read one explicitly selected GitHub Actions job log snapshot.
+    ///
+    /// # Errors
+    /// Returns validation, audit or upstream service errors.
+    async fn get_repository_ci_job_logs(
+        &self,
+        request: GetRepositoryCiJobLogsRequest,
+        _credential: &ForgeCredential,
+    ) -> Result<RepositoryCiJobLogs, ServiceError> {
+        Ok(RepositoryCiJobLogs::unsupported(request.selector))
+    }
+
     /// Retrieve a bounded plain-text step download after authorization.
     ///
     /// # Errors

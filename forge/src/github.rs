@@ -8,23 +8,25 @@ use async_trait::async_trait;
 use base64::Engine;
 use domain::{
     ChangeRequest, ChangeRequestComment, ChangeRequestCommentDetail, ChangeRequestReview,
-    ChangeRequestState, ForgeCredential, ForgeUser, Mergeability, ReadRepositoryFileResponse,
-    RepositoryMergeSettings, RepositoryRef,
+    ChangeRequestState, CiJobLogStatus, ForgeCredential, ForgeUser, Mergeability,
+    ReadRepositoryFileResponse, RepositoryMergeSettings, RepositoryRef,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 pub use crate::github_app::{GitHubAppConfig, GitHubAppCredential};
 
+use crate::ci_log_text::{CanonicalText, redact};
 use crate::{
     ForgeError, ForgeWebhookAdapter, ForgeWebhookError, IssuePaginationLimits,
     issue_list_status_error, next_page_from_link_header, pagination_error,
     read_bounded_issue_response, redirect_error, remaining_deadline, validate_next_page,
 };
 
+mod actions_log;
 mod fork_pull;
 
 const API_VERSION: &str = "2022-11-28";
@@ -120,39 +122,29 @@ impl GitHubActionsResolutionLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ActionsErrorKind {
-    InconsistentData,
-    RetrievalLimit,
-    DownloadFailed,
-    NotFound,
-    PermissionDenied,
-    RateLimited,
-}
-
 #[derive(Clone, Debug)]
-struct ActionsError(String, ActionsErrorKind);
+struct ActionsError(String, CiJobLogStatus);
 
 type CachedActionsResult<T> = Result<Arc<T>, ActionsError>;
 
 impl ActionsError {
     fn inconsistent(message: String) -> Self {
-        Self(message, ActionsErrorKind::InconsistentData)
+        Self(message, CiJobLogStatus::InconsistentData)
     }
 
     fn limit(name: &str) -> Self {
         Self(
             format!("GitHub Actions {name} limit exhausted"),
-            ActionsErrorKind::RetrievalLimit,
+            CiJobLogStatus::RetrievalLimit,
         )
     }
 
     fn download(message: String) -> Self {
-        Self(message, ActionsErrorKind::DownloadFailed)
+        Self(message, CiJobLogStatus::DownloadFailed)
     }
 
     fn missing(message: String) -> Self {
-        Self(message, ActionsErrorKind::NotFound)
+        Self(message, CiJobLogStatus::NotFound)
     }
 }
 
@@ -1092,7 +1084,7 @@ struct GitHubWorkflowRuns {
     workflow_runs: Vec<GitHubWorkflowRun>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct GitHubWorkflowRun {
     id: u64,
     check_suite_id: u64,
@@ -1101,23 +1093,44 @@ struct GitHubWorkflowRun {
     html_url: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl std::fmt::Debug for GitHubWorkflowRun {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GitHubWorkflowRun")
+            .field("id", &self.id)
+            .field("run_attempt", &self.run_attempt)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 struct GitHubWorkflowJobs {
     total_count: u64,
     jobs: Vec<GitHubWorkflowJob>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct GitHubWorkflowJob {
     id: u64,
     run_id: u64,
     run_attempt: Option<u64>,
+    status: Option<String>,
     head_sha: String,
     name: String,
     conclusion: Option<String>,
     check_run_url: String,
     #[serde(default)]
     steps: Vec<GitHubWorkflowStep>,
+}
+
+impl std::fmt::Debug for GitHubWorkflowJob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GitHubWorkflowJob")
+            .field("id", &self.id)
+            .field("run_attempt", &self.run_attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1282,7 +1295,7 @@ impl<'a> GitHubActionsResolver<'a> {
     fn api_status_error(response: &reqwest::Response, phase: &str) -> ActionsError {
         let status = response.status();
         let kind = match status {
-            StatusCode::TOO_MANY_REQUESTS => ActionsErrorKind::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS => CiJobLogStatus::RateLimited,
             StatusCode::FORBIDDEN
                 if response
                     .headers()
@@ -1292,18 +1305,18 @@ impl<'a> GitHubActionsResolver<'a> {
                         .headers()
                         .contains_key(reqwest::header::RETRY_AFTER) =>
             {
-                ActionsErrorKind::RateLimited
+                CiJobLogStatus::RateLimited
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 return ActionsError(
                     format!(
                         "GitHub Actions {phase} access was denied. Grant Actions: read and re-approve the installation"
                     ),
-                    ActionsErrorKind::PermissionDenied,
+                    CiJobLogStatus::PermissionDenied,
                 );
             }
-            StatusCode::NOT_FOUND => ActionsErrorKind::NotFound,
-            _ => ActionsErrorKind::DownloadFailed,
+            StatusCode::NOT_FOUND => CiJobLogStatus::NotFound,
+            _ => CiJobLogStatus::DownloadFailed,
         };
         ActionsError(
             format!("GitHub Actions {phase} returned status {status}"),
@@ -1743,11 +1756,10 @@ impl<'a> GitHubActionsResolver<'a> {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn fetch_job_log(
+    async fn fetch_job_log_body(
         &mut self,
         job_id: u64,
-    ) -> Result<Arc<domain::CiLogExcerpt>, ActionsError> {
+    ) -> Result<([u8; 32], CanonicalText), ActionsError> {
         let endpoint = format!(
             "{}/repos/{}/actions/jobs/{job_id}/logs",
             self.adapter.api_base(),
@@ -1759,42 +1771,76 @@ impl<'a> GitHubActionsResolver<'a> {
                 &format!("job-log lookup for job {job_id}"),
             )
             .await?;
-        if response.status() == StatusCode::FORBIDDEN {
-            return Err(ActionsError::inconsistent(
-                "GitHub Actions access was denied; grant Actions: read and re-approve the installation"
-                    .to_string(),
-            ));
-        }
         if response.status() != StatusCode::FOUND {
-            return Err(ActionsError::inconsistent(format!(
-                "GitHub Actions job-log lookup for job {job_id} returned status {}",
-                response.status()
-            )));
+            return Err(Self::api_status_error(
+                &response,
+                &format!("job-log lookup for job {job_id}"),
+            ));
         }
         let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
         let location = locations.next().ok_or_else(|| {
-            ActionsError::inconsistent(format!(
-                "GitHub Actions job-log lookup for job {job_id} omitted Location"
-            ))
+            ActionsError(
+                format!("GitHub Actions job-log lookup for job {job_id} omitted Location"),
+                CiJobLogStatus::DestinationRejected,
+            )
         })?;
         if locations.next().is_some() {
-            return Err(ActionsError::inconsistent(format!(
-                "GitHub Actions job-log lookup for job {job_id} returned multiple Location headers"
-            )));
+            return Err(ActionsError(
+                format!(
+                    "GitHub Actions job-log lookup for job {job_id} returned multiple Location headers"
+                ),
+                CiJobLogStatus::DestinationRejected,
+            ));
         }
-        let destination = location
-            .to_str()
-            .ok()
-            .and_then(|value| Url::parse(value).ok())
-            .ok_or_else(|| {
-                ActionsError::inconsistent(format!(
+        let invalid_destination = || {
+            ActionsError(
+                format!(
                     "GitHub Actions job-log lookup for job {job_id} returned an invalid destination"
-                ))
-            })?;
+                ),
+                CiJobLogStatus::DestinationRejected,
+            )
+        };
+        let location = location.to_str().map_err(|_| invalid_destination())?;
+        if location.split_once("://").is_none_or(|(_, rest)| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .is_none_or(|authority| authority.contains('@'))
+        }) {
+            return Err(invalid_destination());
+        }
+        let destination = Url::parse(location).map_err(|_| invalid_destination())?;
         let api = Url::parse(self.adapter.api_base()).map_err(|_| {
             ActionsError::inconsistent("configured GitHub API origin is invalid".to_string())
         })?;
         let destination = validate_signed_log_destination(&api, destination, job_id)?;
+        let bytes = self.download_job_log(job_id, destination.clone()).await?;
+        let raw_digest = Sha256::digest(&bytes).into();
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            ActionsError::inconsistent(format!(
+                "GitHub Actions job log for job {job_id} is not valid UTF-8"
+            ))
+        })?;
+        let canonical = redact(
+            text,
+            false,
+            &[
+                self.token.as_deref().unwrap_or_default(),
+                self.adapter.config.token.as_deref().unwrap_or_default(),
+                location,
+                destination.as_str(),
+            ],
+            self.limits.log_bytes,
+            || self.remaining().map(|_| ()),
+            || ActionsError::limit("redacted log byte or allocation"),
+        )?;
+        Ok((raw_digest, canonical))
+    }
+
+    async fn download_job_log(
+        &mut self,
+        job_id: u64,
+        destination: Url,
+    ) -> Result<Vec<u8>, ActionsError> {
         Self::checked_charge(
             &mut self.budget.log_downloads,
             1,
@@ -1803,9 +1849,10 @@ impl<'a> GitHubActionsResolver<'a> {
         )?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| {
-                ActionsError::inconsistent(format!(
+                ActionsError::download(format!(
                     "GitHub Actions could not prepare job-log download for job {job_id}"
                 ))
             })?;
@@ -1820,7 +1867,7 @@ impl<'a> GitHubActionsResolver<'a> {
                 } else {
                     "could not be prepared"
                 };
-                ActionsError::inconsistent(format!(
+                ActionsError::download(format!(
                     "GitHub Actions signed job-log request for job {job_id} {failure}"
                 ))
             })?;
@@ -1828,29 +1875,37 @@ impl<'a> GitHubActionsResolver<'a> {
         request.headers_mut().remove(reqwest::header::AUTHORIZATION);
         request.headers_mut().remove(reqwest::header::USER_AGENT);
         request.headers_mut().remove("x-github-api-version");
-        let mut response = client.execute(request).await.map_err(|error| {
+        let response = client.execute(request).await.map_err(|error| {
             let sanitized = error.without_url();
             let failure = if sanitized.is_timeout() {
                 "timed out"
             } else {
                 "failed"
             };
-            ActionsError::inconsistent(format!(
+            ActionsError::download(format!(
                 "GitHub Actions signed job-log request {failure} for job {job_id}"
             ))
         })?;
         if response.status().is_redirection() {
-            return Err(ActionsError::inconsistent(format!(
+            return Err(ActionsError::download(format!(
                 "GitHub Actions signed job-log response redirected for job {job_id} with status {}",
                 response.status()
             )));
         }
-        if !response.status().is_success() {
-            return Err(ActionsError::inconsistent(format!(
+        if response.status() != StatusCode::OK {
+            return Err(ActionsError::download(format!(
                 "GitHub Actions signed job-log response failed for job {job_id} with status {}",
                 response.status()
             )));
         }
+        self.read_signed_job_log(job_id, response).await
+    }
+
+    async fn read_signed_job_log(
+        &mut self,
+        job_id: u64,
+        mut response: reqwest::Response,
+    ) -> Result<Vec<u8>, ActionsError> {
         let remaining_total = self
             .limits
             .log_total_bytes
@@ -1879,7 +1934,7 @@ impl<'a> GitHubActionsResolver<'a> {
                     } else {
                         "failed"
                     };
-                    ActionsError::inconsistent(format!(
+                    ActionsError::download(format!(
                         "GitHub Actions signed job-log stream {failure} for job {job_id}"
                     ))
                 })?;
@@ -1902,11 +1957,15 @@ impl<'a> GitHubActionsResolver<'a> {
                 .map_err(|_| ActionsError::limit("signed log allocation"))?;
             bytes.extend_from_slice(&chunk);
         }
-        let text = String::from_utf8(bytes).map_err(|_| {
-            ActionsError::inconsistent(format!(
-                "GitHub Actions job log for job {job_id} is not valid UTF-8"
-            ))
-        })?;
+        Ok(bytes)
+    }
+
+    async fn fetch_job_log(
+        &mut self,
+        job_id: u64,
+    ) -> Result<Arc<domain::CiLogExcerpt>, ActionsError> {
+        let (_, canonical) = self.fetch_job_log_body(job_id).await?;
+        let text = canonical.text.as_str();
         let mut selected = Vec::new();
         for line in text.lines().rev().filter(|line| !line.trim().is_empty()) {
             if selected.len() == self.limits.excerpt_lines {
@@ -2011,15 +2070,15 @@ impl<'a> GitHubActionsResolver<'a> {
                 }
                 domain::GitHubActionsCheck::Unavailable {
                     code: match error.1 {
-                        ActionsErrorKind::NotFound if check.status != "completed" => {
+                        CiJobLogStatus::NotFound if check.status != "completed" => {
                             "pending_identity"
                         }
-                        ActionsErrorKind::NotFound => "identity_unavailable",
-                        ActionsErrorKind::PermissionDenied => "permission_denied",
-                        ActionsErrorKind::RateLimited => "rate_limited",
-                        ActionsErrorKind::RetrievalLimit => "retrieval_limit",
-                        ActionsErrorKind::DownloadFailed => "lookup_failed",
-                        ActionsErrorKind::InconsistentData => "inconsistent_data",
+                        CiJobLogStatus::NotFound => "identity_unavailable",
+                        CiJobLogStatus::PermissionDenied => "permission_denied",
+                        CiJobLogStatus::RateLimited => "rate_limited",
+                        CiJobLogStatus::RetrievalLimit => "retrieval_limit",
+                        CiJobLogStatus::DownloadFailed => "lookup_failed",
+                        _ => "inconsistent_data",
                     }
                     .into(),
                     message: error.0,
@@ -2190,11 +2249,15 @@ fn validate_signed_log_destination(
         || destination.host_str().is_none_or(str::is_empty)
         || !destination.username().is_empty()
         || destination.password().is_some()
+        || destination.fragment().is_some()
         || (api.scheme() == "https" && destination.scheme() != "https")
     {
-        return Err(ActionsError::inconsistent(format!(
-            "GitHub Actions job-log destination for job {job_id} failed security validation"
-        )));
+        return Err(ActionsError(
+            format!(
+                "GitHub Actions job-log destination for job {job_id} failed security validation"
+            ),
+            CiJobLogStatus::DestinationRejected,
+        ));
     }
     Ok(destination)
 }
@@ -2340,6 +2403,36 @@ async fn build_change_request_ci_details(
 
 #[async_trait]
 impl crate::ForgeAdapter for GitHubAdapter {
+    async fn get_repository_ci_job_logs(
+        &self,
+        repository: &RepositoryRef,
+        selector: domain::CiJobLogSelector,
+        options: domain::CiStepLogOptions,
+        credential: &ForgeCredential,
+    ) -> Result<domain::RepositoryCiJobLogs, ForgeError> {
+        if !selector.valid() {
+            return Err(ForgeError::InvalidPayload(
+                "Job log IDs must be positive u64 values".into(),
+            ));
+        }
+        options
+            .validate()
+            .map_err(|message| ForgeError::InvalidPayload(message.into()))?;
+        let mut resolver = GitHubActionsResolver::new(
+            self,
+            repository,
+            None,
+            credential,
+            GitHubActionsResolutionLimits::default(),
+        )?;
+        Ok(resolver
+            .selected_job_log(selector, &options)
+            .await
+            .unwrap_or_else(|error| {
+                domain::RepositoryCiJobLogs::unavailable(selector, error.1, error.0)
+            }))
+    }
+
     fn effective_credential(&self, credential: &ForgeCredential) -> ForgeCredential {
         ForgeCredential {
             token: self.effective_token(credential),
@@ -5179,6 +5272,30 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             Some("*/*")
         );
         assert!(!signed.headers.contains_key("x-github-api-version"));
+
+        let page = adapter(&server.uri())
+            .get_repository_ci_job_logs(
+                &repository(),
+                domain::CiJobLogSelector {
+                    run_id: 100,
+                    run_attempt: 2,
+                    job_id: 77,
+                },
+                domain::CiStepLogOptions::default(),
+                &credential(),
+            )
+            .await
+            .expect("failed job snapshot");
+        assert_eq!(page.status, CiJobLogStatus::Available);
+        assert!(page.snapshot_complete);
+        assert_eq!(
+            page.identity.expect("job identity").conclusion.as_deref(),
+            Some("failure")
+        );
+        assert_eq!(
+            page.text.as_deref(),
+            Some("\ncompile ok\nassertion failed\n")
+        );
     }
 
     #[tokio::test]
@@ -5278,6 +5395,51 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             requests
                 .iter()
                 .all(|request| !request.url.path().ends_with("/jobs/2002/logs"))
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_failed_checks_keep_lookup_priority_and_output_order() {
+        let server = MockServer::start().await;
+        mount_actions_resolution(&server, 22, 202, 2, 2002, Vec::new(), "failed\n").await;
+        let mut green = actions_check(1, 11, "green first");
+        green.conclusion = Some("success".into());
+        let details = build_change_request_ci_details(
+            &adapter(&server.uri()),
+            &repository(),
+            "head-sha",
+            &credential(),
+            Vec::new(),
+            vec![green, actions_check(2, 22, "failed second")],
+            GitHubActionsResolutionLimits {
+                suite_lookups: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("CI details");
+        assert_eq!(details.state, domain::CommitStatusState::Failure);
+        assert_eq!(details.details[0].context, "green first");
+        assert!(matches!(
+            &details.details[0].github_actions,
+            Some(domain::GitHubActionsCheck::Unavailable { code, .. }) if code == "retrieval_limit"
+        ));
+        assert_eq!(details.details[1].context, "failed second");
+        assert!(matches!(
+            details.details[1].resolution,
+            domain::CiResolution::Resolved { .. }
+        ));
+        assert!(matches!(
+            details.details[1].github_actions,
+            Some(domain::GitHubActionsCheck::Correlated { job_id: 2002, .. })
+        ));
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("provider requests")
+                .len(),
+            4
         );
     }
 
@@ -5547,7 +5709,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             .mount(&server)
             .await;
         for (attempt, check, job, status, conclusion, times) in [
-            (1, 1, 101, "completed", Some("success"), 1),
+            (1, 1, 101, "completed", Some("success"), 2),
             (2, 2, 102, "in_progress", None, 1),
         ] {
             Mock::given(method("GET"))
@@ -5590,6 +5752,48 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             Some(domain::GitHubActionsCheck::Unavailable { .. })
         ));
 
+        let location = format!("{}/signed-warning?signature=hidden", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/org/repo/actions/jobs/101/logs"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", &location))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/signed-warning"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("warning: 🙂 user-token {location}\r\n")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = adapter
+            .get_repository_ci_job_logs(
+                &repository(),
+                domain::CiJobLogSelector {
+                    run_id: 100,
+                    run_attempt: 1,
+                    job_id: 101,
+                },
+                domain::CiStepLogOptions {
+                    start: Some(domain::CiLogStart::Tail),
+                    ..Default::default()
+                },
+                &credential(),
+            )
+            .await
+            .expect("selected log");
+        assert_eq!(page.status, CiJobLogStatus::Available);
+        assert!(page.snapshot_complete && page.beginning_cursor.is_some());
+        assert_eq!(
+            page.text.as_deref(),
+            Some("warning: 🙂 [REDACTED] [REDACTED]\r\n")
+        );
+        assert_eq!(
+            page.identity.expect("job identity").conclusion.as_deref(),
+            Some("success")
+        );
         assert!(matches!(
             details.details[0].resolution,
             domain::CiResolution::Unsupported
@@ -5797,6 +6001,127 @@ rRwzv5g6zr/Xm2UKcduXYVQs
     }
 
     #[tokio::test]
+    async fn actions_log_download_rejects_bad_framing_encoding_and_expansion() {
+        for (body, duplicate_location, status) in [
+            (vec![0xff], false, CiJobLogStatus::InconsistentData),
+            (vec![b'a'; 65], false, CiJobLogStatus::RetrievalLimit),
+            (vec![b'x'; 12], false, CiJobLogStatus::RetrievalLimit),
+            (
+                b"unused".to_vec(),
+                true,
+                CiJobLogStatus::DestinationRejected,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let response = ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/output?secret=first", server.uri()));
+            let response = if duplicate_location {
+                response.append_header("Location", format!("{}/output?secret=second", server.uri()))
+            } else {
+                response
+            };
+            Mock::given(path("/repos/org/repo/actions/jobs/7/logs"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/output"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .expect(u64::from(!duplicate_location))
+                .mount(&server)
+                .await;
+            let adapter = adapter(&server.uri());
+            let repo = repository();
+            let credential = ForgeCredential {
+                token: Some("x".into()),
+            };
+            let mut resolver = GitHubActionsResolver::new(
+                &adapter,
+                &repo,
+                None,
+                &credential,
+                GitHubActionsResolutionLimits {
+                    log_bytes: 64,
+                    ..Default::default()
+                },
+            )
+            .expect("resolver");
+            let error = resolver
+                .job_log(7)
+                .await
+                .expect_err("rejected body or redirect");
+            assert_eq!(error.1, status);
+            assert!(!error.0.contains("secret="));
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_signed_log_request_cannot_exceed_shared_deadline() {
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/org/repo/actions/jobs/7/logs"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/slow", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("late body sentinel")
+                    .set_delay(Duration::from_secs(8)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = adapter(&server.uri());
+        let repo = repository();
+        let credential = credential();
+        let mut resolver = GitHubActionsResolver::new(
+            &adapter,
+            &repo,
+            None,
+            &credential,
+            GitHubActionsResolutionLimits {
+                deadline: Duration::from_secs(2),
+                ..Default::default()
+            },
+        )
+        .expect("resolver");
+        let failure = resolver.job_log(7).await.expect_err("timeout");
+        assert!(failure.0.contains("timed out") || failure.0.contains("deadline"));
+        assert!(!failure.0.contains("sentinel"));
+        assert_eq!(resolver.budget.log_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn actions_log_redacts_a_token_split_across_http_chunks() {
+        let (location, fixture) = one_shot_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nuser-\r\n5\r\ntoken\r\n5\r\n rest\r\n0\r\n\r\n".to_vec(),
+        );
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/org/repo/actions/jobs/7/logs"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", location))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = adapter(&server.uri());
+        let repo = repository();
+        let credential = credential();
+        let mut resolver = GitHubActionsResolver::new(
+            &adapter,
+            &repo,
+            None,
+            &credential,
+            GitHubActionsResolutionLimits::default(),
+        )
+        .expect("resolver");
+        let excerpt = resolver.job_log(7).await.expect("redacted excerpt");
+        assert_eq!(excerpt.lines, ["[REDACTED] rest"]);
+        fixture.join().expect("chunked fixture");
+    }
+
+    #[tokio::test]
     async fn actions_truncated_log_stream_sanitizes_transport_error() {
         let (log_url, fixture) = one_shot_http_response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndestination-body-secret"
@@ -5828,6 +6153,381 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         assert!(!error.0.contains("location-query-secret"));
         assert!(!error.0.contains("destination-body-secret"));
         fixture.join().expect("truncated fixture");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn actions_paged_discovery_and_selected_read_fail_closed_at_record_cap() {
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        let selector = domain::CiJobLogSelector {
+            run_id: 100,
+            run_attempt: 1,
+            job_id: 202,
+        };
+        for (total, second, earlier, status) in [
+            (2, Some((2, 202)), 0, CiJobLogStatus::Available),
+            (3, Some((3, 202)), 0, CiJobLogStatus::RetrievalLimit),
+            (2, Some((2, 202)), 1, CiJobLogStatus::RetrievalLimit),
+            (2, Some((1, 202)), 0, CiJobLogStatus::InconsistentData),
+            (2, Some((2, 201)), 0, CiJobLogStatus::InconsistentData),
+            (2, None, 0, CiJobLogStatus::InconsistentData),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/repos/org/repo/actions/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": 1, "workflow_runs": [{
+                        "id": 100, "head_sha": HEAD, "run_attempt": 1, "check_suite_id": 9,
+                        "html_url": "https://github.example/org/repo/actions/runs/100"
+                    }]
+                })))
+                .mount(&server)
+                .await;
+            let endpoint = "/repos/org/repo/actions/runs/100/attempts/1/jobs";
+            let jobs = |total, id, check| {
+                serde_json::json!({
+                    "total_count": total, "jobs": [{
+                        "id": id, "run_id": 100, "run_attempt": 1, "head_sha": HEAD, "name": "build",
+                        "status": "completed", "conclusion": "success",
+                        "check_run_url": format!("{}/repos/Org/Repo/check-runs/{check}", server.uri())
+                    }]
+                })
+            };
+            let (first_job, first_check) = if status == CiJobLogStatus::RetrievalLimit {
+                (202, 42)
+            } else {
+                (201, 41)
+            };
+            let mut first =
+                ResponseTemplate::new(200).set_body_json(jobs(total, first_job, first_check));
+            if second.is_some() {
+                first = first.insert_header(
+                    "Link",
+                    format!("<{}{endpoint}?page=2>; rel=\"next\"", server.uri()),
+                );
+            }
+            Mock::given(path(endpoint))
+                .and(query_param("page", "1"))
+                .respond_with(first)
+                .mount(&server)
+                .await;
+            if let Some((total, id)) = second {
+                Mock::given(path(endpoint))
+                    .and(query_param("page", "2"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(jobs(total, id, 42)))
+                    .mount(&server)
+                    .await;
+            }
+            let adapter = adapter(&server.uri());
+            let repo = repository();
+            let credential = credential();
+            let limits = GitHubActionsResolutionLimits {
+                workflow_jobs: 2,
+                ..Default::default()
+            };
+            let mut discovery =
+                GitHubActionsResolver::new(&adapter, &repo, Some(HEAD), &credential, limits)
+                    .expect("discovery");
+            discovery.budget.workflow_jobs = earlier;
+            let mut check = actions_check(42, 9, "green");
+            check.conclusion = Some("success".into());
+            let correlated = discovery.correlate(&check).await;
+            if status == CiJobLogStatus::Available {
+                assert_eq!(
+                    correlated.expect("page-two identity").selector(),
+                    domain::GitHubActionsCheck::Correlated {
+                        run_id: 100,
+                        run_attempt: 1,
+                        job_id: 202,
+                        check_run_id: 42,
+                    },
+                );
+                assert!(discovery.correlate(&check).await.is_ok());
+                assert_eq!(discovery.budget.workflow_jobs, 2);
+                assert_eq!(discovery.budget.api_requests, 3);
+            } else {
+                assert_eq!(correlated.err().expect("lookup failure").1, status);
+            }
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .expect("requests")
+                    .iter()
+                    .all(|request| !request.url.path().ends_with("/logs"))
+            );
+
+            let expected = u64::from(status == CiJobLogStatus::Available);
+            Mock::given(path("/repos/org/repo/actions/jobs/202/logs"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("Location", format!("{}/output", server.uri())),
+                )
+                .expect(expected)
+                .mount(&server)
+                .await;
+            Mock::given(path("/output"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("warning"))
+                .expect(expected)
+                .mount(&server)
+                .await;
+            let mut selected =
+                GitHubActionsResolver::new(&adapter, &repo, None, &credential, limits)
+                    .expect("selection");
+            selected.budget.workflow_jobs = earlier;
+            let page = selected
+                .selected_job_log(selector, &domain::CiStepLogOptions::default())
+                .await;
+            if status == CiJobLogStatus::Available {
+                assert_eq!(page.expect("log page").text.as_deref(), Some("warning"));
+                assert_eq!(selected.budget.workflow_jobs, 2);
+                assert_eq!(selected.budget.api_requests, 3);
+            } else {
+                assert_eq!(page.expect_err("rejected collection").1, status);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_selected_cursors_bind_attempt_and_refuse_changed_output() {
+        let server = MockServer::start().await;
+        for run_attempt in [1, 2] {
+            Mock::given(path(format!(
+                "/repos/org/repo/actions/runs/100/attempts/{run_attempt}/jobs"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1, "jobs": [{
+                    "id": 201, "run_id": 100, "run_attempt": run_attempt,
+                    "name": "active", "status": "in_progress",
+                    "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                    "check_run_url": format!("{}/repos/org/repo/check-runs/42", server.uri())
+                }]
+            })))
+            .mount(&server)
+            .await;
+        }
+        let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signed_reads = Arc::clone(&downloads);
+        Mock::given(path("/repos/org/repo/actions/jobs/201/logs"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/mutable", server.uri())),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/mutable"))
+            .respond_with(move |_: &wiremock::Request| {
+                let reads = signed_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let log = if reads == 0 {
+                    "first warning"
+                } else {
+                    "first warning\nmore output"
+                };
+                ResponseTemplate::new(200).set_body_string(log)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let adapter = adapter(&server.uri());
+        let repo = repository();
+        let credential = credential();
+        let selector = domain::CiJobLogSelector {
+            run_id: 100,
+            run_attempt: 1,
+            job_id: 201,
+        };
+        let page = adapter
+            .get_repository_ci_job_logs(
+                &repo,
+                selector,
+                domain::CiStepLogOptions {
+                    page_bytes: Some(5),
+                    ..Default::default()
+                },
+                &credential,
+            )
+            .await
+            .expect("first page");
+        assert_eq!(page.text.as_deref(), Some("first"));
+        let options = domain::CiStepLogOptions {
+            cursor: page.next_cursor,
+            ..Default::default()
+        };
+        let mismatched = adapter
+            .get_repository_ci_job_logs(
+                &repo,
+                domain::CiJobLogSelector {
+                    run_attempt: 2,
+                    ..selector
+                },
+                options.clone(),
+                &credential,
+            )
+            .await
+            .expect("binding mismatch");
+        assert_eq!(mismatched.status, CiJobLogStatus::BindingMismatch);
+        assert!(mismatched.text.is_none() && mismatched.next_cursor.is_none());
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let stale = adapter
+            .get_repository_ci_job_logs(&repo, selector, options, &credential)
+            .await
+            .expect("stale cursor");
+        assert_eq!(stale.status, CiJobLogStatus::StaleCursor);
+        assert!(stale.text.is_none() && stale.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn actions_selected_availability_separates_api_and_signed_host_failures() {
+        use CiJobLogStatus::{
+            DownloadFailed, NotFound, PermissionDenied, RateLimited, Unavailable,
+        };
+
+        let selector = domain::CiJobLogSelector {
+            run_id: 100,
+            run_attempt: 2,
+            job_id: 201,
+        };
+        for (listed, api_status, signed_status, conclusion, expected) in [
+            (403, None, None, None, PermissionDenied),
+            (429, None, None, None, RateLimited),
+            (404, None, None, None, NotFound),
+            (200, Some(404), None, None, Unavailable),
+            (200, Some(403), None, None, PermissionDenied),
+            (200, Some(302), Some(403), None, DownloadFailed),
+            (200, Some(302), Some(200), None, Unavailable),
+            (200, Some(404), None, Some("cancelled"), Unavailable),
+        ] {
+            let server = MockServer::start().await;
+            let status = if conclusion.is_some() {
+                "completed"
+            } else {
+                "in_progress"
+            };
+            let response = if listed == 200 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": 1, "jobs": [{
+                        "id": 201, "run_id": 100, "run_attempt": 2, "name": "build",
+                        "status": status, "conclusion": conclusion, "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                        "check_run_url": format!("{}/repos/org/repo/check-runs/42", server.uri())
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(listed).set_body_string("listing-secret-marker")
+            };
+            Mock::given(path("/repos/org/repo/actions/runs/100/attempts/2/jobs"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            if let Some(api_status) = api_status {
+                let response = if api_status == 302 {
+                    ResponseTemplate::new(302).insert_header(
+                        "Location",
+                        format!("{}/signed?signature=location-secret-marker", server.uri()),
+                    )
+                } else {
+                    ResponseTemplate::new(api_status).set_body_string("api-secret-marker")
+                };
+                Mock::given(path("/repos/org/repo/actions/jobs/201/logs"))
+                    .respond_with(response)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            if let Some(signed_status) = signed_status {
+                let response = if signed_status == 200 {
+                    ResponseTemplate::new(200)
+                } else {
+                    ResponseTemplate::new(signed_status).set_body_string("signed-secret-marker")
+                };
+                Mock::given(path("/signed"))
+                    .respond_with(response)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let page = adapter(&server.uri())
+                .get_repository_ci_job_logs(
+                    &repository(),
+                    selector,
+                    domain::CiStepLogOptions::default(),
+                    &credential(),
+                )
+                .await
+                .expect("typed result");
+            assert_eq!(page.status, expected);
+            let serialized = serde_json::to_string(&page).expect("safe envelope");
+            assert!(!serialized.contains("secret-marker"));
+            assert!(page.text.is_none() && !page.snapshot_complete);
+            assert!(page.next_cursor.is_none() && page.beginning_cursor.is_none());
+            assert_eq!(page.identity.is_some(), listed == 200);
+            if let Some(identity) = page.identity {
+                assert_eq!(identity.job_status.as_deref(), Some(status));
+                assert_eq!(identity.conclusion.as_deref(), conclusion);
+                let message = page.message.expect("reason");
+                let retry =
+                    conclusion.is_none() && matches!(expected, Unavailable | DownloadFailed);
+                assert_eq!(message.contains("Retry later"), retry);
+                if signed_status == Some(403) {
+                    assert!(message.contains("signed job-log") && message.contains("403"));
+                }
+            }
+            let count = server.received_requests().await.expect("requests").len();
+            assert_eq!(
+                count,
+                1 + usize::from(api_status.is_some()) + usize::from(signed_status.is_some())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_selected_job_missing_from_complete_attempt_skips_log_requests() {
+        let server = MockServer::start().await;
+        let jobs = [
+            (201, 41, "in_progress", None),
+            (202, 42, "completed", Some("success")),
+        ]
+        .map(|(id, check_id, status, conclusion)| {
+            serde_json::json!({
+                "id": id, "run_id": 100, "run_attempt": 2, "name": "build",
+                "status": status, "conclusion": conclusion, "head_sha": "head-sha",
+                "check_run_url": format!("{}/repos/org/repo/check-runs/{check_id}", server.uri())
+            })
+        });
+        Mock::given(method("GET"))
+            .and(path("/repos/org/repo/actions/runs/100/attempts/2/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": jobs.len(), "jobs": jobs
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let selector = domain::CiJobLogSelector {
+            run_id: 100,
+            run_attempt: 2,
+            job_id: 203,
+        };
+        let page = adapter(&server.uri())
+            .get_repository_ci_job_logs(
+                &repository(),
+                selector,
+                domain::CiStepLogOptions::default(),
+                &credential(),
+            )
+            .await
+            .expect("typed result for missing job");
+        assert_eq!(page.selector, selector);
+        assert_eq!(page.status, CiJobLogStatus::NotFound);
+        assert!(
+            page.message
+                .expect("reason")
+                .contains("job 203 was not found in run 100 attempt 2")
+        );
+        assert!(page.identity.is_none() && page.text.is_none() && !page.snapshot_complete);
+        assert!(page.next_cursor.is_none() && page.beginning_cursor.is_none());
+        assert_eq!(server.received_requests().await.expect("requests").len(), 1);
     }
 
     #[tokio::test]
@@ -5963,7 +6663,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             .workflow_run(9)
             .await
             .expect_err("ambiguous complete listing");
-        assert_eq!(error.1, ActionsErrorKind::InconsistentData);
+        assert_eq!(error.1, CiJobLogStatus::InconsistentData);
         assert!(error.0.contains("multiple workflow runs"));
         assert_eq!(resolver.budget.workflow_runs, 2);
         assert_eq!(resolver.budget.api_requests, 2);
@@ -5980,7 +6680,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
                 .await
                 .expect_err("remaining allowance")
                 .1,
-            ActionsErrorKind::RetrievalLimit
+            CiJobLogStatus::RetrievalLimit
         );
         assert_eq!(resolver.budget.workflow_runs, 2);
         assert_eq!(resolver.budget.api_requests, 1);
