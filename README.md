@@ -1222,9 +1222,14 @@ generated output. A smaller page cannot bypass the download or canonical
 limit. Failure excerpts still use their own 512 KiB per-log and 2 MiB total
 download limits.
 
-Each page re-fetches the retained output. If GitHub appends, replaces, or
-shortens it, restart with a fresh `start: "tail"` or `start: "beginning"`.
-GitHub Actions cursors apply to the original repository, attempt, and job.
+Each page makes a fresh authenticated job-log lookup. A continuation or
+rewind may reuse a redacted snapshot in memory when the same signed resource
+confirms the original strong ETag with a matching 304 response. GitHub may
+rotate signed URLs or omit strong validators. In those cases, and after cache
+expiry, eviction, or a gateway restart, the gateway downloads and validates
+the whole log again. If GitHub appends, replaces, or shortens the output,
+restart with a fresh `start: "tail"` or `start: "beginning"`. GitHub Actions
+cursors apply to the original repository, attempt, and job.
 `snapshot_complete` describes EOF of the retained output. The observed job
 status and conclusion are reported separately.
 

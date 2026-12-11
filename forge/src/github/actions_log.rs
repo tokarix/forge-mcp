@@ -1,12 +1,20 @@
 //! Verified GitHub Actions job selection and strict retained-output cursors.
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::mem::size_of;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use domain::{
     CiJobLogIdentity, CiJobLogSelector, CiJobLogStatus, CiLogStart, CiStepLogOptions,
     RepositoryCiJobLogs,
+};
+use reqwest::StatusCode;
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue,
+    TRANSFER_ENCODING, VARY,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +32,10 @@ const RESPONSE_CAP: usize = 512 * 1024;
 const SELECTED_RAW_BYTES: usize = 16 * 1024 * 1024;
 const SELECTED_CANONICAL_BYTES: usize = 16 * 1024 * 1024;
 const SELECTED_BUILDERS: usize = 2;
+const CACHE_ENTRIES: usize = 4;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_ETAG_BYTES: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct SelectedJobLimits {
@@ -240,9 +252,174 @@ struct Snapshot {
     id: String,
 }
 
+type CacheKey = [u8; 32];
+
+#[derive(Default)]
+pub(super) struct SnapshotCache(Mutex<VecDeque<CachedSnapshot>>);
+
+#[derive(Clone)]
+struct CachedSnapshot {
+    key: CacheKey,
+    snapshot: Arc<Snapshot>,
+    etag: HeaderValue,
+    created: Instant,
+    size: usize,
+}
+
+impl SnapshotCache {
+    fn prune(entries: &mut VecDeque<CachedSnapshot>, now: Instant) {
+        entries.retain(|entry| now.duration_since(entry.created) < CACHE_LIFETIME);
+    }
+
+    fn get(&self, key: CacheKey, snapshot_id: &str) -> Option<CachedSnapshot> {
+        let mut entries = self.0.lock().ok()?;
+        Self::prune(&mut entries, Instant::now());
+        let index = entries
+            .iter()
+            .position(|entry| entry.key == key && entry.snapshot.id == snapshot_id)?;
+        let entry = entries.remove(index)?;
+        entries.push_back(entry.clone());
+        Some(entry)
+    }
+
+    fn invalidate(&self, old: &CachedSnapshot) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.retain(|entry| {
+                entry.key != old.key || !Arc::ptr_eq(&entry.snapshot, &old.snapshot)
+            });
+        }
+    }
+
+    fn replace(&self, key: CacheKey, snapshot: Arc<Snapshot>, etag: Option<HeaderValue>) {
+        let Ok(mut entries) = self.0.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        Self::prune(&mut entries, now);
+        entries.retain(|entry| entry.key != key);
+        let Some(etag) = etag else { return };
+        let size = size_of::<CachedSnapshot>()
+            + size_of::<Snapshot>()
+            + 4 * size_of::<usize>()
+            + snapshot.canonical.text.capacity()
+            + snapshot.canonical.redactions.capacity() * size_of::<Range<usize>>()
+            + snapshot.binding.capacity()
+            + snapshot.id.capacity()
+            + etag.as_bytes().len();
+        if size > CACHE_BYTES {
+            return;
+        }
+        let mut retained: usize = entries.iter().map(|entry| entry.size).sum();
+        while entries.len() >= CACHE_ENTRIES || retained + size > CACHE_BYTES {
+            let Some(entry) = entries.pop_front() else {
+                return;
+            };
+            retained -= entry.size;
+        }
+        entries.push_back(CachedSnapshot {
+            key,
+            snapshot,
+            etag,
+            created: now,
+            size,
+        });
+    }
+}
+
+fn cache_key(binding: &str, inputs: &[&str]) -> CacheKey {
+    let mut hash = Sha256::new();
+    for piece in std::iter::once(binding).chain(inputs.iter().copied()) {
+        hash.update(piece.len().to_be_bytes());
+        hash.update(piece.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn cacheable_headers(headers: &HeaderMap) -> bool {
+    // Conservatively skip any named or wildcard variant.
+    !headers.contains_key(VARY)
+        && headers.get_all(CACHE_CONTROL).iter().all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(',').all(|directive| {
+                    !directive
+                        .split('=')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("no-store")
+                })
+            })
+        })
+}
+
+fn strong_etag(headers: &HeaderMap) -> Option<&HeaderValue> {
+    let mut tags = headers.get_all(ETAG).iter();
+    let tag = tags.next()?;
+    let bytes = tag.as_bytes();
+    if tags.next().is_some() || bytes.len() > MAX_ETAG_BYTES {
+        return None;
+    }
+    let [b'"', opaque @ .., b'"'] = bytes else {
+        return None;
+    };
+    opaque
+        .iter()
+        .all(|byte| matches!(byte, b'!' | b'#'..=b'~'))
+        .then_some(tag)
+}
+
+fn cacheable_etag(
+    headers: &HeaderMap,
+    inputs: &[&str],
+    location: &SignedJobLogLocation,
+) -> Option<HeaderValue> {
+    if !cacheable_headers(headers) {
+        return None;
+    }
+    let tag = strong_etag(headers)?;
+    let opaque = tag.to_str().ok()?.trim_matches('"');
+    if inputs
+        .iter()
+        .any(|secret| !secret.is_empty() && opaque.contains(secret))
+        || (!opaque.is_empty()
+            && (location.original.contains(opaque) || location.url.as_str().contains(opaque)))
+        || location
+            .url
+            .query_pairs()
+            .any(|(_, value)| !value.is_empty() && opaque.contains(value.as_ref()))
+    {
+        return None;
+    }
+    // Copy the validator alone so its backing allocation cannot retain other
+    // response bytes.
+    let mut tag = HeaderValue::from_bytes(tag.as_bytes()).ok()?;
+    tag.set_sensitive(true);
+    Some(tag)
+}
+
+fn revalidate(
+    response: &reqwest::Response,
+    cached: Option<&CachedSnapshot>,
+    job_id: u64,
+) -> Result<Arc<Snapshot>, ActionsError> {
+    let headers = response.headers();
+    if let Some(entry) = cached
+        && cacheable_headers(headers)
+        && !headers.contains_key(CONTENT_RANGE)
+        && !headers.contains_key(CONTENT_ENCODING)
+        && !headers.contains_key(TRANSFER_ENCODING)
+        && strong_etag(headers) == Some(&entry.etag)
+    {
+        return Ok(Arc::clone(&entry.snapshot));
+    }
+    Err(ActionsError::download(format!(
+        "GitHub Actions could not verify the retained log validator for job {job_id}. Retry the request"
+    )))
+}
+
 impl Snapshot {
     fn page(
-        self,
+        &self,
         identity: CiJobLogIdentity,
         options: &CiStepLogOptions,
         cursor: Option<Cursor>,
@@ -398,8 +575,26 @@ impl GitHubActionsResolver<'_> {
                 CiJobLogStatus::BindingMismatch,
             ));
         }
-        let job_id = identity.selector.job_id;
+        let snapshot = self
+            .load_snapshot(identity.selector.job_id, binding, cursor.as_ref(), limits)
+            .await?;
+        let page = snapshot.page(identity.clone(), options, cursor)?;
+        check_deadline(self.budget.deadline)?;
+        Ok(page)
+    }
+
+    async fn load_snapshot(
+        &mut self,
+        job_id: u64,
+        binding: String,
+        cursor: Option<&Cursor>,
+        limits: SelectedJobLimits,
+    ) -> Result<Arc<Snapshot>, ActionsError> {
         let location = self.lookup_job_log(job_id).await?;
+        let tokens = [self.token.clone(), self.adapter.config.token.clone()];
+        let inputs = redaction_inputs(&tokens, &location);
+        let key = cache_key(&binding, &inputs);
+        let cache = &self.adapter.selected_log_cache;
         let permit = tokio::time::timeout_at(
             self.budget.deadline.into(),
             Arc::clone(&self.adapter.selected_log_builders).acquire_owned(),
@@ -413,26 +608,32 @@ impl GitHubActionsResolver<'_> {
                 CiJobLogStatus::RetrievalLimit,
             )
         })?;
+        let cached = cursor.and_then(|cursor| cache.get(key, &cursor.snapshot));
         let response = self
-            .request_signed_job_log(job_id, location.url.clone())
+            .request_signed_job_log(
+                job_id,
+                location.url.clone(),
+                cached.as_ref().map(|entry| &entry.etag),
+            )
             .await?;
+        if response.status() == StatusCode::NOT_MODIFIED {
+            let result = revalidate(&response, cached.as_ref(), job_id);
+            if result.is_err()
+                && let Some(entry) = &cached
+            {
+                cache.invalidate(entry);
+            }
+            return result;
+        }
+        let etag = cacheable_etag(response.headers(), &inputs, &location);
+        drop(cached);
         let bytes = self
             .read_signed_job_log(job_id, response, |limit| byte_limit("raw download", limit))
             .await?;
         let deadline = self.budget.deadline;
-        let token = self.token.clone();
-        let configured = self.adapter.config.token.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Snapshot::build(
-                bytes,
-                job_id,
-                binding,
-                &location,
-                &[token, configured],
-                limits,
-                deadline,
-            )
+            Snapshot::build(bytes, job_id, binding, &location, &tokens, limits, deadline)
         });
         let snapshot = tokio::time::timeout_at(deadline.into(), worker)
             .await
@@ -440,10 +641,24 @@ impl GitHubActionsResolver<'_> {
             .map_err(|_| ActionsError::download(format!(
                 "GitHub Actions could not process the retained log for job {job_id}. Retry the request"
             )))??;
-        let page = snapshot.page(identity.clone(), options, cursor)?;
         check_deadline(deadline)?;
-        Ok(page)
+        let snapshot = Arc::new(snapshot);
+        cache.replace(key, Arc::clone(&snapshot), etag);
+        Ok(snapshot)
     }
+}
+
+fn redaction_inputs<'a>(
+    tokens: &'a [Option<String>; 2],
+    location: &'a SignedJobLogLocation,
+) -> [&'a str; 4] {
+    let [effective, configured] = tokens;
+    [
+        effective.as_deref().unwrap_or_default(),
+        configured.as_deref().unwrap_or_default(),
+        &location.original,
+        location.url.as_str(),
+    ]
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), ActionsError> {
@@ -463,16 +678,10 @@ impl Snapshot {
         limits: SelectedJobLimits,
         deadline: Instant,
     ) -> Result<Self, ActionsError> {
-        let [effective, configured] = tokens;
         let canonical = GitHubActionsResolver::canonical_job_log(
             &bytes,
             job_id,
-            &[
-                effective.as_deref().unwrap_or_default(),
-                configured.as_deref().unwrap_or_default(),
-                &location.original,
-                location.url.as_str(),
-            ],
+            &redaction_inputs(tokens, location),
             limits.canonical_bytes,
             || check_deadline(deadline),
             || byte_limit("canonical UTF-8", limits.canonical_bytes),
@@ -572,6 +781,51 @@ mod tests {
             .expect("tiny result");
         assert_eq!(tiny.minimum_page_bytes, Some(4));
         assert!(tiny.text.is_none() && tiny.next_cursor.is_none());
+    }
+
+    #[test]
+    fn cache_bounds_entries_and_expires_without_extending_lifetime() {
+        let cache = SnapshotCache::default();
+        for index in 0..=4 {
+            cache.replace(
+                [index; 32],
+                Arc::new(snapshot("retained")),
+                Some(HeaderValue::from_static(r#""stable""#)),
+            );
+        }
+        let id = snapshot("retained").id;
+        assert!(cache.get([0; 32], &id).is_none());
+        assert!(cache.get([1; 32], &id).is_some());
+        assert!(cache.get([1; 32], "different").is_none());
+        {
+            let mut entries = cache.0.lock().expect("cache entries");
+            let last = entries.back_mut().expect("last used entry");
+            last.created = Instant::now()
+                .checked_sub(CACHE_LIFETIME)
+                .expect("past instant");
+        }
+        assert!(cache.get([1; 32], &id).is_none());
+        assert!(cache.get([2; 32], &id).is_some());
+        assert_ne!(cache_key("a", &["b", "cd"]), cache_key("a", &["bc", "d"]));
+    }
+
+    #[test]
+    fn cache_budget_charges_reserved_text_and_spans() {
+        let cache = SnapshotCache::default();
+        for index in 0..3 {
+            let mut item = snapshot("fixture");
+            item.canonical.text.reserve_exact(16 * 1024 * 1024);
+            item.canonical.redactions.reserve_exact(512 * 1024);
+            cache.replace(
+                [index; 32],
+                Arc::new(item),
+                Some(HeaderValue::from_static(r#""stable""#)),
+            );
+        }
+        let id = snapshot("fixture").id;
+        assert!(cache.get([0; 32], &id).is_none());
+        assert!(cache.get([1; 32], &id).is_some());
+        assert!(cache.get([2; 32], &id).is_some());
     }
 
     #[test]

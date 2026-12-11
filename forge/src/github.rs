@@ -12,7 +12,9 @@ use domain::{
     ReadRepositoryFileResponse, RepositoryMergeSettings, RepositoryRef,
 };
 use hmac::{Hmac, KeyInit, Mac};
-use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING};
+use reqwest::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue, IF_NONE_MATCH, TRANSFER_ENCODING,
+};
 use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -188,6 +190,7 @@ pub struct GitHubAdapter {
     config: GitHubConfig,
     managed_app_credentials: Vec<GitHubAppCredential>,
     selected_log_builders: Arc<tokio::sync::Semaphore>,
+    selected_log_cache: Arc<actions_log::SnapshotCache>,
 }
 
 #[derive(Clone)]
@@ -222,6 +225,7 @@ impl GitHubAdapter {
                 .build()?,
             fork_pull_client: fork_pull::client()?,
             selected_log_builders: actions_log::builders(),
+            selected_log_cache: Arc::default(),
             config,
             managed_app_credentials: Vec::new(),
         })
@@ -250,6 +254,7 @@ impl GitHubAdapter {
             client,
             fork_pull_client: fork_pull::client()?,
             selected_log_builders: actions_log::builders(),
+            selected_log_cache: Arc::default(),
             config,
             managed_app_credentials: vec![managed_credential],
         })
@@ -1844,6 +1849,7 @@ impl<'a> GitHubActionsResolver<'a> {
         &mut self,
         job_id: u64,
         destination: Url,
+        validator: Option<&HeaderValue>,
     ) -> Result<reqwest::Response, ActionsError> {
         Self::checked_charge(
             &mut self.budget.log_downloads,
@@ -1883,6 +1889,11 @@ impl<'a> GitHubActionsResolver<'a> {
         request.headers_mut().remove(reqwest::header::AUTHORIZATION);
         request.headers_mut().remove(reqwest::header::USER_AGENT);
         request.headers_mut().remove("x-github-api-version");
+        if let Some(validator) = validator {
+            request
+                .headers_mut()
+                .insert(IF_NONE_MATCH, validator.clone());
+        }
         let response = client.execute(request).await.map_err(|error| {
             let sanitized = error.without_url();
             if sanitized.is_timeout() {
@@ -2000,7 +2011,7 @@ impl<'a> GitHubActionsResolver<'a> {
     ) -> Result<Arc<domain::CiLogExcerpt>, ActionsError> {
         let location = self.lookup_job_log(job_id).await?;
         let response = self
-            .request_signed_job_log(job_id, location.url.clone())
+            .request_signed_job_log(job_id, location.url.clone(), None)
             .await?;
         let bytes = self
             .read_signed_job_log(job_id, response, |_| ActionsError::limit("signed log byte"))
@@ -6659,6 +6670,354 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         .await;
         assert_no_selected_output(&page, RetrievalLimit);
         assert!(page.message.expect("deadline reason").contains("Retry"));
+    }
+
+    async fn selected_page(
+        adapter: &GitHubAdapter,
+        credential: &ForgeCredential,
+        cursor: Option<String>,
+    ) -> domain::RepositoryCiJobLogs {
+        let start = cursor.is_none().then_some(domain::CiLogStart::Tail);
+        adapter
+            .get_repository_ci_job_logs(
+                &repository(),
+                SELECTED_JOB,
+                domain::CiStepLogOptions {
+                    cursor,
+                    start,
+                    page_bytes: Some(5),
+                },
+                credential,
+            )
+            .await
+            .expect("selected log")
+    }
+
+    #[tokio::test]
+    async fn actions_selected_revalidates_rewind_and_eof_across_adapter_clones() {
+        let api = MockServer::start().await;
+        mount_selected_job(&api).await;
+        mount_selected_location(&api, &format!("{}/body", api.uri())).await;
+        let bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = Arc::clone(&bytes);
+        Mock::given(path("/body"))
+            .respond_with(move |request: &wiremock::Request| {
+                assert!(!request.headers.contains_key("authorization"));
+                if let Some(tag) = request.headers.get("if-none-match") {
+                    assert_eq!(tag, "\"stable\"");
+                    ResponseTemplate::new(304).insert_header("ETag", "\"stable\"")
+                } else {
+                    sent.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+                    ResponseTemplate::new(200)
+                        .insert_header("ETag", "\"stable\"")
+                        .set_body_string("0123456789")
+                }
+            })
+            .expect(4)
+            .mount(&api)
+            .await;
+        let current = adapter(&api.uri());
+        let cloned = current.clone();
+        let credential = credential();
+        let tail = selected_page(&current, &credential, None).await;
+        assert_eq!(tail.text.as_deref(), Some("56789"));
+        let rewind = selected_page(&cloned, &credential, tail.beginning_cursor.clone()).await;
+        assert_eq!(rewind.text.as_deref(), Some("01234"));
+        let eof = selected_page(&current, &credential, rewind.next_cursor).await;
+        assert_eq!(eof.text, tail.text);
+        assert!(eof.snapshot_complete && eof.next_cursor.is_none());
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 10);
+
+        let restarted = adapter(&api.uri());
+        let rewind = selected_page(&restarted, &credential, tail.beginning_cursor).await;
+        assert_eq!(rewind.text.as_deref(), Some("01234"));
+        assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 20);
+        let requests = api.received_requests().await.expect("requests");
+        for suffix in ["/jobs", "/logs"] {
+            let authenticated = requests
+                .iter()
+                .filter(|request| request.url.path().ends_with(suffix));
+            assert_eq!(authenticated.clone().count(), 4);
+            assert!(authenticated.into_iter().all(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|value| value == "Bearer user-token")
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_selected_validates_every_200_even_with_the_same_etag() {
+        let api = MockServer::start().await;
+        mount_selected_job(&api).await;
+        mount_selected_location(&api, &format!("{}/body", api.uri())).await;
+        Mock::given(path("/body"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = if request.headers.contains_key("if-none-match") {
+                    "retained warning\nB"
+                } else {
+                    "retained warning\nA"
+                };
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"repeated\"")
+                    .set_body_string(body)
+            })
+            .expect(2)
+            .mount(&api)
+            .await;
+        let adapter = adapter(&api.uri());
+        let credential = credential();
+        let tail = selected_page(&adapter, &credential, None).await;
+        let rewind = selected_page(&adapter, &credential, tail.beginning_cursor).await;
+        assert_no_selected_output(&rewind, CiJobLogStatus::StaleCursor);
+    }
+
+    #[tokio::test]
+    async fn actions_selected_falls_back_without_a_cacheable_validator() {
+        for (headers, test_name) in [
+            (vec![], "missing"),
+            (vec![("ETag", "W/\"weak\"")], "weak"),
+            (
+                vec![
+                    ("ETag", "\"stable\""),
+                    ("Cache-Control", "public, no-store"),
+                ],
+                "no-store",
+            ),
+            (
+                vec![("ETag", "\"stable\""), ("Vary", "Accept-Encoding")],
+                "vary",
+            ),
+            (vec![("ETag", "\"user-token\"")], "credential"),
+            (
+                vec![("ETag", "\"location-secret-marker\"")],
+                "signed query value",
+            ),
+        ] {
+            let api = MockServer::start().await;
+            mount_selected_job(&api).await;
+            mount_selected_location(
+                &api,
+                &format!("{}/body?signature=location-secret-marker", api.uri()),
+            )
+            .await;
+            let response = headers.into_iter().fold(
+                ResponseTemplate::new(200).set_body_string("0123456789"),
+                |response, (key, value)| response.insert_header(key, value),
+            );
+            Mock::given(path("/body"))
+                .respond_with(response)
+                .expect(2)
+                .mount(&api)
+                .await;
+            let adapter = adapter(&api.uri());
+            let credential = credential();
+            let tail = selected_page(&adapter, &credential, None).await;
+            let rewind = selected_page(&adapter, &credential, tail.beginning_cursor).await;
+            assert_eq!(rewind.text.as_deref(), Some("01234"));
+            assert!(
+                api.received_requests()
+                    .await
+                    .expect("requests")
+                    .iter()
+                    .all(|request| !request.headers.contains_key("if-none-match")),
+                "{test_name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_selected_rejects_unverified_304_and_revoked_access() {
+        for (status, tags, no_store) in [
+            (304, vec![], false),
+            (304, vec!["W/\"stable\""], false),
+            (304, vec!["\"changed\""], false),
+            (304, vec!["\"stable\"", "\"stable\""], false),
+            (304, vec!["\"stable\""], true),
+            (503, vec!["\"stable\""], false),
+        ] {
+            let api = MockServer::start().await;
+            mount_selected_job(&api).await;
+            mount_selected_location(&api, &format!("{}/body", api.uri())).await;
+            let mut response = tags
+                .into_iter()
+                .fold(ResponseTemplate::new(status), |template, tag| {
+                    template.append_header("ETag", tag)
+                });
+            if no_store {
+                response = response.insert_header("Cache-Control", "no-store");
+            }
+            Mock::given(path("/body"))
+                .and(header("if-none-match", "\"stable\""))
+                .respond_with(response)
+                .expect(1)
+                .mount(&api)
+                .await;
+            Mock::given(path("/body"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("ETag", "\"stable\"")
+                        .set_body_string("0123456789"),
+                )
+                .expect(1 + u64::from(status == 304))
+                .mount(&api)
+                .await;
+            let adapter = adapter(&api.uri());
+            let credential = credential();
+            let tail = selected_page(&adapter, &credential, None).await;
+            let failed = selected_page(&adapter, &credential, tail.beginning_cursor.clone()).await;
+            assert_no_selected_output(&failed, CiJobLogStatus::DownloadFailed);
+            if status == 304 {
+                let retry =
+                    selected_page(&adapter, &credential, tail.beginning_cursor.clone()).await;
+                assert_eq!(retry.text.as_deref(), Some("01234"));
+            }
+
+            api.reset().await;
+            mount_selected_job(&api).await;
+            Mock::given(path("/repos/org/repo/actions/jobs/201/logs"))
+                .respond_with(ResponseTemplate::new(403).set_body_string("provider-secret-marker"))
+                .expect(1)
+                .mount(&api)
+                .await;
+            let denied = selected_page(&adapter, &credential, tail.beginning_cursor).await;
+            assert_no_selected_output(&denied, CiJobLogStatus::PermissionDenied);
+            assert_eq!(api.received_requests().await.expect("requests").len(), 2);
+        }
+
+        let api = MockServer::start().await;
+        mount_selected_job(&api).await;
+        mount_selected_location(&api, &format!("{}/body", api.uri())).await;
+        Mock::given(path("/body"))
+            .respond_with(ResponseTemplate::new(304).insert_header("ETag", "\"unsolicited\""))
+            .expect(1)
+            .mount(&api)
+            .await;
+        let page = selected_page(&adapter(&api.uri()), &credential(), None).await;
+        assert_no_selected_output(&page, CiJobLogStatus::DownloadFailed);
+    }
+
+    #[tokio::test]
+    async fn actions_selected_rotated_locations_and_credentials_force_full_fetch() {
+        for (rotate_location, rotate_token) in [(true, false), (false, true)] {
+            let api = MockServer::start().await;
+            let mut adapter = adapter(&api.uri());
+            mount_selected_job(&api).await;
+            mount_selected_location(&api, &format!("{}/body?signature=original", api.uri())).await;
+            Mock::given(path("/body"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("ETag", "\"stable\"")
+                        .set_body_string("0123456789 rotated-configured-token"),
+                )
+                .expect(1)
+                .mount(&api)
+                .await;
+            let credential = credential();
+            let tail = selected_page(&adapter, &credential, None).await;
+
+            api.reset().await;
+            if rotate_token {
+                // Both adapters share the cache but use different configured redaction inputs.
+                let mut cloned = adapter.clone();
+                cloned.config.token = Some("rotated-configured-token".into());
+                adapter = cloned;
+            }
+            mount_selected_job(&api).await;
+            let signature = if rotate_location {
+                "rotated"
+            } else {
+                "original"
+            };
+            mount_selected_location(&api, &format!("{}/body?signature={signature}", api.uri()))
+                .await;
+            Mock::given(path("/body"))
+                .and(query_param("signature", signature))
+                .respond_with(|request: &wiremock::Request| {
+                    assert!(!request.headers.contains_key("if-none-match"));
+                    ResponseTemplate::new(200)
+                        .insert_header("ETag", "\"stable\"")
+                        .set_body_string("0123456789 rotated-configured-token")
+                })
+                .expect(1)
+                .mount(&api)
+                .await;
+            let rewind = selected_page(&adapter, &credential, tail.beginning_cursor).await;
+            if rotate_token {
+                assert_no_selected_output(&rewind, CiJobLogStatus::StaleCursor);
+            } else {
+                assert_eq!(rewind.text.as_deref(), Some("01234"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_selected_rejects_rebinding_repository_run_job_and_head() {
+        let api = MockServer::start().await;
+        mount_selected_job(&api).await;
+        mount_selected_location(&api, &format!("{}/body", api.uri())).await;
+        Mock::given(path("/body"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", r#""stable""#)
+                    .set_body_string("0123456789"),
+            )
+            .expect(1)
+            .mount(&api)
+            .await;
+        let adapter = adapter(&api.uri());
+        let credential = credential();
+        let tail = selected_page(&adapter, &credential, None).await;
+
+        for (name, head, run_id, job_id) in [
+            ("other", "head-sha", 100, 201),
+            ("repo", "other-head", 100, 201),
+            ("repo", "head-sha", 101, 201),
+            ("repo", "head-sha", 100, 202),
+        ] {
+            api.reset().await;
+            Mock::given(path(format!(
+                "/repos/org/{name}/actions/runs/{run_id}/attempts/2/jobs"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1, "jobs": [{
+                    "id": job_id, "run_id": run_id, "run_attempt": 2, "name": "build",
+                    "status": "completed", "conclusion": "success", "head_sha": head,
+                    "check_run_url": format!("{}/repos/org/{name}/check-runs/42", api.uri())
+                }]
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+            let response = adapter
+                .get_repository_ci_job_logs(
+                    &RepositoryRef {
+                        name: name.into(),
+                        ..repository()
+                    },
+                    domain::CiJobLogSelector {
+                        run_id,
+                        job_id,
+                        ..SELECTED_JOB
+                    },
+                    domain::CiStepLogOptions {
+                        cursor: tail.beginning_cursor.clone(),
+                        ..Default::default()
+                    },
+                    &credential,
+                )
+                .await
+                .expect("typed result");
+            assert_no_selected_output(&response, CiJobLogStatus::BindingMismatch);
+            assert_eq!(
+                api.received_requests()
+                    .await
+                    .expect("one verified attempt lookup")
+                    .len(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

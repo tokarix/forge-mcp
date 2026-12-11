@@ -5406,8 +5406,18 @@ mod tests {
                 let mut canonical =
                     "warning: early 🙂\r\n[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\n"
                         .to_owned();
+                let pad = " ".repeat(PAGE_BYTES - 2 - canonical.len());
+                raw.push_str(&pad);
+                canonical.push_str(&pad);
+                raw.push('🙂');
+                canonical.push('🙂');
+                let pad = " ".repeat(2 * PAGE_BYTES - 4 - canonical.len());
+                raw.push_str(&pad);
+                canonical.push_str(&pad);
+                raw.push_str(&resource);
+                canonical.push_str("[REDACTED]");
                 let build = "gcc -O2 -pipe -c src/compile.c -o build/compile.o\n";
-                let compile_output = build.repeat(size / (build.len() * 6));
+                let compile_output = build.repeat((size - raw.len()) / (build.len() * 6));
                 for version in VERSIONS {
                     let marker = format!(">>> Emerging {version} to /\n");
                     raw.push_str(&marker);
@@ -5426,7 +5436,17 @@ mod tests {
             assert_eq!(source.len(), size);
             Mock::given(path("/output"))
                 .and(wiremock::matchers::query_param("job", job.to_string()))
-                .respond_with(ResponseTemplate::new(200).set_body_string(source))
+                .respond_with(move |request: &wiremock::Request| {
+                    let tag = r#""stable-portage""#;
+                    if let Some(sent) = request.headers.get("if-none-match") {
+                        assert_eq!(sent, tag);
+                        ResponseTemplate::new(304).insert_header("ETag", tag)
+                    } else {
+                        ResponseTemplate::new(200)
+                            .insert_header("ETag", tag)
+                            .set_body_raw(source.as_bytes(), "text/plain")
+                    }
+                })
                 .mount(&provider)
                 .await;
         }
@@ -5572,6 +5592,10 @@ mod tests {
                     .await
                     .expect("fresh");
                 assert_eq!(rewind, fresh);
+                assert_eq!(
+                    rewind["text"].as_str().expect("rewind text").len(),
+                    PAGE_BYTES - 2
+                );
                 let mut page = rewind;
                 let mut output = String::new();
                 loop {
@@ -5624,6 +5648,35 @@ mod tests {
                 .all(|request| !request.headers.contains_key("authorization")
                     && !request.headers.contains_key("x-github-api-version"))
         );
+        let transfers = requests
+            .iter()
+            .filter(|request| request.url.path() == "/output");
+        assert_eq!(
+            transfers
+                .clone()
+                .filter(|request| !request.headers.contains_key("if-none-match"))
+                .count(),
+            14
+        );
+        assert!(
+            transfers
+                .clone()
+                .filter(|request| request.headers.contains_key("if-none-match"))
+                .count()
+                > 128
+        );
+        for prefix in [
+            "/repos/org/repo/actions/runs/",
+            "/repos/org/repo/actions/jobs/",
+        ] {
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request.url.path().starts_with(prefix))
+                    .count(),
+                transfers.clone().count()
+            );
+        }
         let records = audit.records().expect("audit");
         assert!(
             records
@@ -9950,7 +10003,11 @@ pub struct CiJobLogsPath {
 /// Each request verifies attempt membership. Limits are 16 MiB raw and 16 MiB
 /// canonical UTF-8 after redaction under a shared 30-second deadline. Tail
 /// returns a beginning cursor for rewind. Follow `next_cursor` until retained EOF.
-/// For an oversized log, inspect the job in GitHub or reduce generated output.
+/// Continuation or rewind can reuse a redacted snapshot after a matching
+/// strong `ETag` on a 304 from the same signed resource. Cache misses, including
+/// after restart, require a full fetch. If the log changes, restart from
+/// beginning or tail. For an oversized log, inspect it in GitHub or reduce
+/// generated output.
 #[utoipa::path(
     get,
     path = "/api/v1/repos/{forge}/{owner}/{repo}/ci/github-actions/runs/{run_id}/attempts/{run_attempt}/jobs/{job_id}/logs",

@@ -209,6 +209,8 @@ async fn baseline_initialization_and_catalog() {
             "beginning_cursor",
             "next_cursor",
             "EOF",
+            "matching strong ETag",
+            "gateway restart",
         ] {
             assert!(job_description.contains(phrase), "missing {phrase}");
         }
