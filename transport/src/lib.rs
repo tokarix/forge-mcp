@@ -323,6 +323,34 @@ pub enum CiStepLogStartTool {
     Tail,
 }
 
+/// Read one GitHub Actions job pinned to a run attempt.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetRepositoryCiJobLogsTool {
+    /// Forge alias.
+    pub forge: String,
+    /// Authorized repository owner.
+    pub owner: String,
+    /// Authorized repository name.
+    pub repo: String,
+    /// Positive workflow run ID from the check's `github_actions` selector.
+    #[schemars(range(min = 1))]
+    pub run_id: u64,
+    /// Positive attempt number from the selector.
+    #[schemars(range(min = 1))]
+    pub run_attempt: u64,
+    /// Positive Actions job ID from the selector.
+    #[schemars(range(min = 1))]
+    pub job_id: u64,
+    /// Untrusted GitHub Actions snapshot cursor.
+    pub cursor: Option<String>,
+    /// Beginning (default) or tail. Mutually exclusive with cursor.
+    pub start: Option<CiStepLogStartTool>,
+    /// Canonical UTF-8 bytes from 1 through 65536. Default 16384.
+    #[schemars(range(min = 1, max = 65536))]
+    pub page_bytes: Option<usize>,
+}
+
 /// Explicit retained output selection, independent of provider step state.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2077,6 +2105,105 @@ impl McpShim {
         self.gateway_get(url, &gw.token).await
     }
 
+    /// Read one independently authorized, pinned job log snapshot.
+    #[tool(
+        input_schema = schema_for_type::<GetRepositoryCiJobLogsTool>(),
+        name = "get_repository_ci_job_logs",
+        description = "Read retained GitHub Actions text for the repository and explicit run_id, run_attempt and job_id from github_actions check discovery. Works with successful, failed and running jobs when GitHub exposes the log. Retry later if an active job has no output. Actions: read and installation reapproval may be needed. Each request authorizes and revalidates the attempt and fetches up to 512 KiB of output under a shared 30-second budget. Default beginning and 16384 UTF-8 bytes per page, range 1-65536. Use start=tail for recent warnings and beginning_cursor to rewind. Pass next_cursor to continue and concatenate text without separators. A changed snapshot requires a fresh beginning or tail. Snapshot EOF describes retained output. GitHub Actions and Woodpecker cursors are distinct."
+    )]
+    async fn get_repository_ci_job_logs(
+        &self,
+        Parameters(request): Parameters<GetRepositoryCiJobLogsTool>,
+    ) -> Result<String, McpError> {
+        let selector = domain::CiJobLogSelector {
+            run_id: request.run_id,
+            run_attempt: request.run_attempt,
+            job_id: request.job_id,
+        };
+        let options = domain::CiStepLogOptions {
+            cursor: request.cursor,
+            page_bytes: request.page_bytes,
+            start: request.start.map(|start| match start {
+                CiStepLogStartTool::Beginning => domain::CiLogStart::Beginning,
+                CiStepLogStartTool::Tail => domain::CiLogStart::Tail,
+            }),
+        };
+        if !selector.valid() {
+            return Err(McpError::invalid_params(
+                "Job log IDs must be positive u64 values",
+                None,
+            ));
+        }
+        options
+            .validate()
+            .map_err(|message| McpError::invalid_params(message, None))?;
+        let gw = self.resolve_gateway(&request.forge).await?;
+        let mut url = Self::build_url(
+            &gw.url,
+            &[
+                "api",
+                "v1",
+                "repos",
+                &request.forge,
+                &request.owner,
+                &request.repo,
+                "ci",
+                "github-actions",
+                "runs",
+                &selector.run_id.to_string(),
+                "attempts",
+                &selector.run_attempt.to_string(),
+                "jobs",
+                &selector.job_id.to_string(),
+                "logs",
+            ],
+        )?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(cursor) = options.cursor {
+                query.append_pair("cursor", &cursor);
+            }
+            if let Some(start) = options.start {
+                query.append_pair(
+                    "start",
+                    match start {
+                        domain::CiLogStart::Beginning => "beginning",
+                        domain::CiLogStart::Tail => "tail",
+                    },
+                );
+            }
+            if let Some(bytes) = options.page_bytes {
+                query.append_pair("page_bytes", &bytes.to_string());
+            }
+        }
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(&gw.token)
+            .send()
+            .await
+            .map_err(|_| {
+                McpError::internal_error("GitHub Actions job log gateway request failed", None)
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = match status {
+                reqwest::StatusCode::BAD_REQUEST => {
+                    "Invalid GitHub Actions job log selector, options or cursor"
+                }
+                reqwest::StatusCode::FORBIDDEN => "Repository access denied",
+                _ => "GitHub Actions job log gateway request failed",
+            };
+            return Err(Self::map_http_error(status, message.into()));
+        }
+        response.text().await.map_err(|_| {
+            McpError::internal_error(
+                "Could not read GitHub Actions job log gateway response",
+                None,
+            )
+        })
+    }
+
     /// Explicit bounded retained output; no live following or current-head authority.
     #[tool(
         input_schema = schema_for_type::<GetRepositoryCiStepLogsTool>(),
@@ -2282,7 +2409,7 @@ impl McpShim {
     #[tool(
         input_schema = schema_for_type::<GetChangeRequestCiDetailsTool>(),
         name = "get_change_request_ci_details",
-        description = "Get the detailed CI/check status for a change request (pull request). Returns the aggregate state (success, pending, failure, error) and detailed per-check information for the current PR head SHA, including bounded Woodpecker pipeline, workflow, step, runner and partial-log evidence when available. A resolved diagnostic does not mean CI passed; component diagnostics describe missing evidence and limits."
+        description = "Get the detailed CI/check status for a change request (pull request). Returns the aggregate state (success, pending, failure, error) and detailed per-check information for the current PR head SHA, including bounded Woodpecker pipeline, workflow, step, runner and partial-log evidence when available. A correlated github_actions field provides the run, attempt and job IDs for get_repository_ci_job_logs on a running or completed check. Discovery is independent of failure excerpts. A resolved diagnostic does not mean CI passed; component diagnostics describe missing evidence and limits."
     )]
     async fn get_change_request_ci_details(
         &self,

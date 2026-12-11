@@ -197,10 +197,45 @@ async fn baseline_initialization_and_catalog() {
         // Issue #269 adds retained logs, with composed schema/session coverage.
         // Issue #275 extends only the get description. Preserve comparison of
         // its complete request schema against the recorded SDK baseline.
+        let actual_tools = catalog["result"]["tools"].as_array().expect("tools");
+        let jobs = actual_tools
+            .iter()
+            .find(|tool| tool["name"] == "get_repository_ci_job_logs")
+            .expect("GitHub Actions job log tool");
+        assert!(
+            jobs["description"]
+                .as_str()
+                .expect("description")
+                .contains("beginning_cursor")
+        );
+        assert_eq!(
+            jobs["inputSchema"]["properties"]["job_id"]["type"],
+            "integer"
+        );
+        for field in ["run_id", "run_attempt", "job_id"] {
+            assert_eq!(
+                jobs["inputSchema"]["properties"][field]["minimum"].as_f64(),
+                Some(1.0)
+            );
+        }
+        let details = actual_tools
+            .iter()
+            .find(|tool| tool["name"] == "get_change_request_ci_details")
+            .expect("CI details tool");
+        assert!(
+            details["description"]
+                .as_str()
+                .expect("description")
+                .contains("github_actions")
+        );
         for frame in [&mut catalog, &mut expected] {
             for tool in frame["result"]["tools"].as_array_mut().expect("tools") {
                 if tool["name"] == "get_change_request" {
                     tool["description"] = json!("source identity description extended by #275");
+                }
+                if tool["name"] == "get_change_request_ci_details" {
+                    tool["description"] =
+                        json!("GitHub Actions discovery description extended by #281");
                 }
             }
             frame["result"]["tools"]
@@ -212,6 +247,7 @@ async fn baseline_initialization_and_catalog() {
                         && tool["name"] != "get_repository_ci_details"
                         && tool["name"] != "get_repository_ci_step_logs"
                         && tool["name"] != "get_repository_ci_step_log_download"
+                        && tool["name"] != "get_repository_ci_job_logs"
                 });
         }
         assert_eq!(catalog, expected);

@@ -39,6 +39,7 @@ use utoipa_scalar::{Scalar, Servable};
         handlers::get_pull_checks,
         handlers::get_pull_ci_details,
         handlers::get_repository_ci_details,
+        handlers::get_repository_ci_job_logs,
         handlers::get_repository_ci_step_logs,
         handlers::get_repository_ci_step_log_download,
         handlers::get_pull_comments,
@@ -71,6 +72,10 @@ use utoipa_scalar::{Scalar, Servable};
         api::CiLogFragmentResult,
         api::CiStepLogStatusResult,
         api::CiStepLogDiagnosticResult,
+        api::CiJobLogSelectorResult,
+        api::CiJobLogIdentityResult,
+        api::CiJobLogStatusResult,
+        api::RepositoryCiJobLogsResult,
         api::GitHubActionsCheckResult,
         api::RepositoryCiStepLogsResult,
         api::CiStepLogSourceResult,
@@ -241,6 +246,10 @@ pub fn build_router_with_diagnostics(
         .route(
             "/api/v1/repos/{forge}/{owner}/{repo}/pulls/{index}/ci-details",
             get(handlers::get_pull_ci_details),
+        )
+        .route(
+            "/api/v1/repos/{forge}/{owner}/{repo}/ci/github-actions/runs/{run_id}/attempts/{run_attempt}/jobs/{job_id}/logs",
+            get(handlers::get_repository_ci_job_logs),
         )
         .route(
             "/api/v1/repos/{forge}/{owner}/{repo}/ci/woodpecker/{provider_repository_id}/pipelines/{pipeline_number}",

@@ -238,6 +238,61 @@ where
             .map_err(|e| ServiceError::Upstream(e.to_string()))
     }
 
+    async fn get_repository_ci_job_logs(
+        &self,
+        request: domain::GetRepositoryCiJobLogsRequest,
+        credential: &ForgeCredential,
+    ) -> Result<domain::RepositoryCiJobLogs, ServiceError> {
+        if !request.selector.valid() {
+            return Err(ServiceError::Validation(
+                "Job log IDs must be positive u64 values".into(),
+            ));
+        }
+        request
+            .options
+            .validate()
+            .map_err(|message| ServiceError::Validation(message.into()))?;
+        let target = format!(
+            "github_actions/{}/{}/{}",
+            request.selector.run_id, request.selector.run_attempt, request.selector.job_id,
+        );
+        self.audit_sink
+            .record(AuditRecord {
+                agent: request.agent.clone(),
+                action: "get_repository_ci_job_logs".into(),
+                repository: request.repository.clone(),
+                target: target.clone(),
+            })
+            .await
+            .map_err(|e| ServiceError::Audit(e.to_string()))?;
+        let result = self
+            .adapter
+            .get_repository_ci_job_logs(
+                &request.repository,
+                request.selector,
+                request.options,
+                credential,
+            )
+            .await
+            .map_err(|error| match error {
+                forge::ForgeError::InvalidPayload(message) => ServiceError::Validation(message),
+                _ => ServiceError::Upstream("GitHub Actions job log reader failed".into()),
+            });
+        let outcome = result
+            .as_ref()
+            .map_or_else(|_| "error".into(), |page| format!("{:?}", page.status));
+        self.audit_sink
+            .record(AuditRecord {
+                agent: request.agent,
+                action: "get_repository_ci_job_logs_outcome".into(),
+                repository: request.repository,
+                target: format!("{target}/{outcome}"),
+            })
+            .await
+            .map_err(|e| ServiceError::Audit(e.to_string()))?;
+        result
+    }
+
     async fn get_repository_ci_step_logs(
         &self,
         request: domain::GetRepositoryCiStepLogsRequest,

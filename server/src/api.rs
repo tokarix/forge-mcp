@@ -302,6 +302,115 @@ impl From<domain::GitHubActionsCheck> for GitHubActionsCheckResult {
     }
 }
 
+/// Pinned GitHub Actions source IDs.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CiJobLogSelectorResult {
+    pub run_id: u64,
+    pub run_attempt: u64,
+    pub job_id: u64,
+}
+
+impl From<domain::CiJobLogSelector> for CiJobLogSelectorResult {
+    fn from(value: domain::CiJobLogSelector) -> Self {
+        Self {
+            run_id: value.run_id,
+            run_attempt: value.run_attempt,
+            job_id: value.job_id,
+        }
+    }
+}
+
+/// Verified source and current job observation.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CiJobLogIdentityResult {
+    pub selector: CiJobLogSelectorResult,
+    pub head_sha: String,
+    pub job_status: Option<String>,
+    pub conclusion: Option<String>,
+}
+
+impl From<domain::CiJobLogIdentity> for CiJobLogIdentityResult {
+    fn from(value: domain::CiJobLogIdentity) -> Self {
+        Self {
+            selector: value.selector.into(),
+            head_sha: value.head_sha,
+            job_status: value.job_status,
+            conclusion: value.conclusion,
+        }
+    }
+}
+
+/// Typed GitHub Actions log availability.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CiJobLogStatusResult {
+    Available,
+    Unsupported,
+    PermissionDenied,
+    RateLimited,
+    NotFound,
+    InconsistentData,
+    Unavailable,
+    DestinationRejected,
+    DownloadFailed,
+    RetrievalLimit,
+    InvalidCursor,
+    BindingMismatch,
+    StaleCursor,
+}
+
+impl From<domain::CiJobLogStatus> for CiJobLogStatusResult {
+    fn from(value: domain::CiJobLogStatus) -> Self {
+        match value {
+            domain::CiJobLogStatus::Available => Self::Available,
+            domain::CiJobLogStatus::Unsupported => Self::Unsupported,
+            domain::CiJobLogStatus::PermissionDenied => Self::PermissionDenied,
+            domain::CiJobLogStatus::RateLimited => Self::RateLimited,
+            domain::CiJobLogStatus::NotFound => Self::NotFound,
+            domain::CiJobLogStatus::InconsistentData => Self::InconsistentData,
+            domain::CiJobLogStatus::Unavailable => Self::Unavailable,
+            domain::CiJobLogStatus::DestinationRejected => Self::DestinationRejected,
+            domain::CiJobLogStatus::DownloadFailed => Self::DownloadFailed,
+            domain::CiJobLogStatus::RetrievalLimit => Self::RetrievalLimit,
+            domain::CiJobLogStatus::InvalidCursor => Self::InvalidCursor,
+            domain::CiJobLogStatus::BindingMismatch => Self::BindingMismatch,
+            domain::CiJobLogStatus::StaleCursor => Self::StaleCursor,
+        }
+    }
+}
+
+/// A bounded page of retained GitHub Actions job output.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RepositoryCiJobLogsResult {
+    pub selector: CiJobLogSelectorResult,
+    pub identity: Option<CiJobLogIdentityResult>,
+    pub status: CiJobLogStatusResult,
+    pub message: Option<String>,
+    pub minimum_page_bytes: Option<usize>,
+    pub byte_offset: Option<usize>,
+    pub text: Option<String>,
+    pub snapshot_complete: bool,
+    pub next_cursor: Option<String>,
+    pub beginning_cursor: Option<String>,
+}
+
+impl From<domain::RepositoryCiJobLogs> for RepositoryCiJobLogsResult {
+    fn from(value: domain::RepositoryCiJobLogs) -> Self {
+        Self {
+            selector: value.selector.into(),
+            identity: value.identity.map(Into::into),
+            status: value.status.into(),
+            message: value.message,
+            minimum_page_bytes: value.minimum_page_bytes,
+            byte_offset: value.byte_offset,
+            text: value.text,
+            snapshot_complete: value.snapshot_complete,
+            next_cursor: value.next_cursor,
+            beginning_cursor: value.beginning_cursor,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum CiResolutionResult {

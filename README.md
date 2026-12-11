@@ -1176,6 +1176,52 @@ operator must deploy the fixed server and rebuild/deploy the shim for the tool
 schema, verify deployed exhaustive listing and `all`, and only then remove
 `needs-input` from `tokarix/cockpit#410`.
 
+### GitHub Actions job logs
+
+On a GitHub pull request, call `get_change_request_ci_details` and look for a
+check's `github_actions` field. A `correlated` result includes `run_id`,
+`run_attempt`, `job_id`, and `check_run_id`. Use the first three IDs together.
+The attempt identifies the job that produced the check, including a retained
+job from an earlier partial rerun. `unavailable` gives a lookup reason. Queued
+checks may need time to acquire a job. Discovery is independent of failure
+excerpts in `resolution` and does not download logs for successful or running
+checks.
+
+Use `get_repository_ci_job_logs` with the same forge, owner, and repository.
+For example, to inspect warnings from a successful job:
+
+```json
+{"forge":"github","owner":"org","repo":"repo","run_id":125,"run_attempt":2,"job_id":7001,"start":"tail"}
+```
+
+For a running job, use its own selector:
+
+```json
+{"forge":"github","owner":"org","repo":"repo","run_id":126,"run_attempt":1,"job_id":7002,"start":"tail"}
+```
+
+The REST equivalent is
+`GET /api/v1/repos/{forge}/{owner}/{repo}/ci/github-actions/runs/{run_id}/attempts/{run_attempt}/jobs/{job_id}/logs`.
+Every page authorizes repository access and verifies attempt membership. GitHub
+credentials need **Actions: read**. An administrator may need to reapprove a
+GitHub App installation after granting that permission. If GitHub has yet to
+expose output for a running job, retry the same fresh tail later.
+
+Pages contain redacted UTF-8 `text` and its canonical `byte_offset`.
+Pass `beginning_cursor` from a tail page to rewind, or `next_cursor` to
+continue. Omit `start` when passing a cursor. Concatenate page text without
+adding separators. The default window is 16,384 bytes from the beginning,
+and `page_bytes` accepts 1–65,536. A page may report the minimum bytes needed
+to fit a Unicode character or an entire redaction. The log fetch is limited
+to 512 KiB and shares a 30-second budget with source verification. Lookup
+records, requests, JSON bytes, and the serialized page are also bounded.
+
+Each page re-fetches the retained output. If GitHub appends, replaces, or
+shortens it, restart with a fresh `start: "tail"` or `start: "beginning"`.
+GitHub Actions cursors apply to the original repository, attempt, and job.
+`snapshot_complete` describes EOF of the retained output. The observed job
+status and conclusion are reported separately.
+
 ### Woodpecker failure evidence
 
 `get_change_request_ci_details` and the repository CI-details REST endpoint

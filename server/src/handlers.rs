@@ -5121,6 +5121,263 @@ mod tests {
         gateway.await.expect("gateway stopped");
     }
 
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn actions_job_logs_mcp_rewind_and_denied_continuation() {
+        use rmcp::{ServiceExt, model::CallToolRequestParams};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, path, query_param},
+        };
+        let provider = MockServer::start().await;
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        Mock::given(path("/repos/org/repo/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "base": {"ref": "main", "sha": head},
+                "head": {"ref": "topic", "sha": head},
+                "html_url": "https://github.example/org/repo/pull/7",
+                "node_id": "PR_fixture", "number": 7, "state": "open", "title": "Running check"
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(path(format!("/repos/org/repo/commits/{head}/status")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": head, "total_count": 0, "statuses": []
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(path(format!("/repos/org/repo/commits/{head}/check-runs")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1, "check_runs": [{
+                    "id": 42, "check_suite": {"id": 9}, "app": {"slug": "github-actions"},
+                    "name": "build", "status": "in_progress"
+                }]
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(path("/repos/org/repo/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1, "workflow_runs": [{
+                    "id": 100, "check_suite_id": 9, "run_attempt": 2, "head_sha": head,
+                    "html_url": "https://github.example/org/repo/actions/runs/100"
+                }]
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        let jobs_path = "/repos/org/repo/actions/runs/100/attempts/2/jobs";
+        for (page, job, check) in [("1", 199, 41), ("2", 200, 42)] {
+            let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 2, "jobs": [{
+                    "id": job, "run_id": 100, "run_attempt": 2, "head_sha": head,
+                    "status": "in_progress", "name": "build",
+                    "check_run_url": format!("{}/repos/Org/Repo/check-runs/{check}", provider.uri())
+                }]
+            }));
+            let response = if page == "1" {
+                response.insert_header(
+                    "Link",
+                    format!("<{}{jobs_path}?page=2>; rel=\"next\"", provider.uri()),
+                )
+            } else {
+                response
+            };
+            Mock::given(path(jobs_path))
+                .and(query_param("page", page))
+                .and(header("authorization", "Bearer caller-secret-marker"))
+                .respond_with(response)
+                .expect(3)
+                .mount(&provider)
+                .await;
+        }
+        Mock::given(path("/repos/org/repo/actions/jobs/200/logs"))
+            .and(header("authorization", "Bearer caller-secret-marker"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("{}/signed?signature=location-secret", provider.uri()),
+            ))
+            .expect(2)
+            .mount(&provider)
+            .await;
+        Mock::given(path("/signed"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("caller-secret-marker\r\nwarning: 🙂"),
+            )
+            .expect(2)
+            .mount(&provider)
+            .await;
+        let audit = Arc::new(audit::InMemoryAuditSink::new());
+        let app = crate::build_router(
+            file_state(&provider.uri(), "github", audit.clone(), true),
+            false,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let gateway = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .expect("gateway");
+        });
+        let config = transport::ShimConfig {
+            channel_startup_spike: false,
+            enable_channels: false,
+            read_only: false,
+            server_name: "test".into(),
+            server_version: "test".into(),
+            gateways: vec![transport::GatewayConfig {
+                name: "test".into(),
+                token: "test-token".into(),
+                url,
+            }],
+        };
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let shim = tokio::spawn(async move {
+            transport::McpShim::new(config)
+                .serve(server_io)
+                .await
+                .expect("shim")
+                .waiting()
+                .await
+                .expect("wait");
+        });
+        let client = ().serve(client_io).await.expect("client");
+        assert!(
+            client
+                .list_all_tools()
+                .await
+                .expect("tools")
+                .iter()
+                .any(|tool| tool.name == "get_repository_ci_job_logs")
+        );
+
+        let args =
+            serde_json::json!({"forge": "test-forge", "owner": "org", "repo": "repo", "index": 7});
+        let discovery = client
+            .call_tool(
+                CallToolRequestParams::new("get_change_request_ci_details")
+                    .with_arguments(args.as_object().expect("args").clone()),
+            )
+            .await
+            .expect("CI details");
+        let discovery: serde_json::Value =
+            serde_json::from_str(&discovery.content[0].as_text().expect("response").text)
+                .expect("JSON");
+        let selector = &discovery["details"][0]["github_actions"];
+        assert_eq!(selector["check_run_id"], 42);
+        assert!(
+            provider
+                .received_requests()
+                .await
+                .expect("requests")
+                .iter()
+                .all(|request| !request.url.path().ends_with("/logs"))
+        );
+
+        let mut args = serde_json::json!({
+            "forge":"test-forge", "owner":"org", "repo":"repo", "run_id":selector["run_id"],
+            "run_attempt":selector["run_attempt"], "job_id":selector["job_id"], "start":"tail", "page_bytes":13
+        }).as_object().expect("args").clone();
+        let tail = client
+            .call_tool(
+                CallToolRequestParams::new("get_repository_ci_job_logs")
+                    .with_arguments(args.clone()),
+            )
+            .await
+            .expect("tail");
+        let tail: serde_json::Value =
+            serde_json::from_str(&tail.content[0].as_text().expect("response").text).expect("JSON");
+        assert_eq!(tail["text"], "warning: 🙂");
+        assert_eq!(tail["snapshot_complete"], true);
+        assert_eq!(tail["identity"]["job_status"], "in_progress");
+        args.remove("start");
+        args.insert("cursor".into(), tail["beginning_cursor"].clone());
+        let rewind = client
+            .call_tool(
+                CallToolRequestParams::new("get_repository_ci_job_logs")
+                    .with_arguments(args.clone()),
+            )
+            .await
+            .expect("rewind");
+        let rewind: serde_json::Value =
+            serde_json::from_str(&rewind.content[0].as_text().expect("response").text)
+                .expect("JSON");
+        assert_eq!(rewind["text"], "[REDACTED]\r\nw");
+        assert_eq!(rewind["snapshot_complete"], false);
+        args.insert("cursor".into(), rewind["next_cursor"].clone());
+        args.insert("repo".into(), "denied".into());
+        let before = provider.received_requests().await.expect("requests").len();
+        let denied = client
+            .call_tool(
+                CallToolRequestParams::new("get_repository_ci_job_logs").with_arguments(args),
+            )
+            .await
+            .expect_err("denied");
+        assert!(denied.to_string().contains("Repository access denied"));
+        let requests = provider.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), before);
+        assert!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/signed")
+                .all(|request| !request.headers.contains_key("authorization")
+                    && !request.headers.contains_key("x-github-api-version"))
+        );
+        let audits = audit.records().expect("audit");
+        let read_audits: Vec<_> = audits
+            .iter()
+            .filter(|record| record.action.starts_with("get_repository_ci_job_logs"))
+            .collect();
+        assert_eq!(read_audits.len(), 4);
+        assert!(
+            read_audits
+                .iter()
+                .all(|record| record.target.starts_with("github_actions/100/2/200"))
+        );
+        client.cancel().await.expect("cancel");
+        shim.await.expect("shim stopped");
+        stop.send(()).expect("stop gateway");
+        gateway.await.expect("gateway stopped");
+    }
+
+    #[test]
+    fn actions_job_log_openapi_registers_route_and_schema() {
+        use utoipa::OpenApi;
+        let spec = serde_json::to_value(crate::ApiDoc::openapi()).expect("OpenAPI");
+        let operation = &spec["paths"]["/api/v1/repos/{forge}/{owner}/{repo}/ci/github-actions/runs/{run_id}/attempts/{run_attempt}/jobs/{job_id}/logs"]
+            ["get"];
+        let params = operation["parameters"].as_array().expect("parameters");
+        for name in [
+            "forge",
+            "owner",
+            "repo",
+            "run_id",
+            "run_attempt",
+            "job_id",
+            "cursor",
+            "start",
+            "page_bytes",
+        ] {
+            assert!(params.iter().any(|p| p["name"] == name));
+        }
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/RepositoryCiJobLogsResult"
+        );
+        assert!(
+            spec["components"]["schemas"]["CiCheckDetailResult"]["properties"]["github_actions"]
+                .is_object()
+        );
+    }
+
     #[test]
     fn step_log_openapi_registers_route_options_and_envelope() {
         use utoipa::OpenApi;
@@ -9380,6 +9637,86 @@ pub async fn get_repository_ci_details(
     Ok::<_, (StatusCode, Json<ErrorBody>)>(Json(crate::api::RepositoryCiDetailsResult::from(
         result,
     )))
+}
+
+/// Explicit GitHub Actions workflow run, attempt and job IDs.
+#[derive(serde::Deserialize)]
+pub struct CiJobLogsPath {
+    forge: String,
+    owner: String,
+    repo: String,
+    run_id: u64,
+    run_attempt: u64,
+    job_id: u64,
+}
+
+/// Read a bounded GitHub Actions snapshot after independent repository authorization.
+#[utoipa::path(
+    get,
+    path = "/api/v1/repos/{forge}/{owner}/{repo}/ci/github-actions/runs/{run_id}/attempts/{run_attempt}/jobs/{job_id}/logs",
+    params(
+        ("forge" = String, Path), ("owner" = String, Path), ("repo" = String, Path),
+        ("run_id" = u64, Path), ("run_attempt" = u64, Path), ("job_id" = u64, Path),
+        ("cursor" = Option<String>, Query, description = "Strict snapshot cursor; changes require explicit restart"),
+        ("start" = Option<String>, Query, description = "beginning (default) or tail; conflicts with cursor"),
+        ("page_bytes" = Option<usize>, Query, description = "Canonical UTF-8 text bytes: 1 through 65536; default 16384"),
+    ),
+    responses(
+        (status = 200, body = crate::api::RepositoryCiJobLogsResult),
+        (status = 400, description = "Invalid input or cursor"),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
+    ),
+    security(("bearer" = []))
+)]
+pub async fn get_repository_ci_job_logs(
+    State(state): State<AppState>,
+    Path(path): Path<CiJobLogsPath>,
+    Query(options): Query<domain::CiStepLogOptions>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let forge = resolve_forge(&state.forge_registry, &path.forge)?;
+    let agent = resolve_agent(
+        &headers,
+        &state.agent_registry,
+        &path.forge,
+        &path.owner,
+        &path.repo,
+    )?;
+    let selector = domain::CiJobLogSelector {
+        run_id: path.run_id,
+        run_attempt: path.run_attempt,
+        job_id: path.job_id,
+    };
+    if !selector.valid() {
+        return Err(map_service_error(domain::ServiceError::Validation(
+            "Job log IDs must be positive u64 values".into(),
+        )));
+    }
+    options
+        .validate()
+        .map_err(|message| map_service_error(domain::ServiceError::Validation(message.into())))?;
+    let result = forge
+        .read_service
+        .get_repository_ci_job_logs(
+            domain::GetRepositoryCiJobLogsRequest {
+                agent: agent.identity.clone(),
+                repository: repo_ref(&path.forge, &path.owner, &path.repo, forge),
+                selector,
+                options,
+            },
+            &resolve_credential(agent, &path.forge, forge),
+        )
+        .await
+        .map_err(map_service_error)?;
+    let status = if result.status == domain::CiJobLogStatus::InvalidCursor {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    Ok::<_, (StatusCode, Json<ErrorBody>)>((
+        status,
+        Json(crate::api::RepositoryCiJobLogsResult::from(result)),
+    ))
 }
 
 /// Explicit selected step IDs and repository-scoped pipeline number.
