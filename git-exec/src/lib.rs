@@ -17,6 +17,11 @@ pub use reword::{CommitMapping, RewordOperation, validate_reword_message};
 
 #[derive(Debug, Error)]
 pub enum GitExecError {
+    #[error("invalid {command} output: {reason}")]
+    InvalidOutput {
+        command: &'static str,
+        reason: &'static str,
+    },
     #[error("git command failed: {command}\nstderr: {stderr}")]
     CommandFailed { command: String, stderr: String },
     #[error("failed to spawn git: {0}")]
@@ -59,6 +64,60 @@ fn identity_env(
 pub enum RebaseOperation {
     Drop { commit: String },
     Fixup { commit: String, into: String },
+}
+
+/// Entry mode from a raw Git diff, including the absent side of an add or delete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryMode {
+    Absent,
+    Regular,
+    Executable,
+    Symlink,
+    Gitlink,
+}
+
+impl EntryMode {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"000000" => Some(Self::Absent),
+            b"100644" => Some(Self::Regular),
+            b"100755" => Some(Self::Executable),
+            b"120000" => Some(Self::Symlink),
+            b"160000" => Some(Self::Gitlink),
+            _ => None,
+        }
+    }
+
+    fn kind(self) -> Self {
+        match self {
+            Self::Executable => Self::Regular,
+            other => other,
+        }
+    }
+}
+
+/// Status of a staged path with rename detection disabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StagedStatus {
+    Added,
+    Deleted,
+    Modified,
+    TypeChanged,
+}
+
+/// A single staged change from HEAD to the index.
+#[derive(Debug, Eq, PartialEq)]
+pub struct StagedChange {
+    pub old_mode: EntryMode,
+    pub new_mode: EntryMode,
+    pub status: StagedStatus,
+    pub path: Vec<u8>,
+}
+
+/// Staged changes and the complete final index, with paths in Git's byte representation.
+pub struct StagedIndex {
+    pub changes: Vec<StagedChange>,
+    pub paths: Vec<Vec<u8>>,
 }
 
 /// A workspace backed by a temporary directory for git operations.
@@ -145,6 +204,40 @@ impl GitWorkspace {
             &self.auth_env,
         )
         .map(|_| ())
+    }
+
+    /// Reads the staged changes and final paths in this private workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Git fails or its output contains unsupported records.
+    pub fn staged_index(&self) -> Result<StagedIndex, GitExecError> {
+        let changes = run_git_bytes(
+            &self.repo_path,
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                "--no-ext-diff",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+            ],
+            &self.auth_env,
+        )?;
+        let changes = parse_staged_changes(&changes)?;
+        let paths = run_git_bytes(
+            &self.repo_path,
+            &["ls-files", "--cached", "-z"],
+            &self.auth_env,
+        )?;
+        let paths = nul_fields(&paths, "git ls-files")?
+            .map(<[u8]>::to_vec)
+            .collect();
+        Ok(StagedIndex { changes, paths })
     }
 
     /// Creates a commit with the given message.
@@ -432,11 +525,104 @@ impl GitWorkspace {
     }
 }
 
+fn nul_fields<'a>(
+    output: &'a [u8],
+    command: &'static str,
+) -> Result<impl Iterator<Item = &'a [u8]>, GitExecError> {
+    let fields = if output.is_empty() {
+        None
+    } else {
+        Some(
+            output
+                .strip_suffix(b"\0")
+                .ok_or(GitExecError::InvalidOutput {
+                    command,
+                    reason: "missing NUL terminator",
+                })?,
+        )
+    };
+    let fields = fields
+        .into_iter()
+        .flat_map(|bytes| bytes.split(|&byte| byte == 0));
+    if fields.clone().any(<[u8]>::is_empty) {
+        return Err(GitExecError::InvalidOutput {
+            command,
+            reason: "empty NUL-delimited field",
+        });
+    }
+    Ok(fields)
+}
+
+fn parse_staged_changes(output: &[u8]) -> Result<Vec<StagedChange>, GitExecError> {
+    let mut fields = nul_fields(output, "git diff --cached --raw")?;
+    let mut changes = Vec::new();
+    while let Some(header) = fields.next() {
+        let invalid = || GitExecError::InvalidOutput {
+            command: "git diff --cached --raw",
+            reason: "malformed or unsupported raw record",
+        };
+        let (old_mode, new_mode, status) = parse_staged_header(header).ok_or_else(invalid)?;
+        let path = fields.next().ok_or_else(invalid)?.to_vec();
+        changes.push(StagedChange {
+            old_mode,
+            new_mode,
+            status,
+            path,
+        });
+    }
+    Ok(changes)
+}
+
+fn parse_staged_header(header: &[u8]) -> Option<(EntryMode, EntryMode, StagedStatus)> {
+    let mut fields = header.strip_prefix(b":")?.split(|&byte| byte == b' ');
+    let old_mode = EntryMode::parse(fields.next()?)?;
+    let new_mode = EntryMode::parse(fields.next()?)?;
+    let old_id = fields.next()?;
+    let new_id = fields.next()?;
+    let status = fields.next()?;
+    if fields.next().is_some()
+        || !matches!(old_id.len(), 40 | 64)
+        || old_id.len() != new_id.len()
+        || !valid_staged_id(old_id, old_mode)
+        || !valid_staged_id(new_id, new_mode)
+    {
+        return None;
+    }
+    let status = match (status, old_mode, new_mode) {
+        (b"A", EntryMode::Absent, new) if new != EntryMode::Absent => StagedStatus::Added,
+        (b"D", old, EntryMode::Absent) if old != EntryMode::Absent => StagedStatus::Deleted,
+        (b"M", old, new) if old != EntryMode::Absent && old.kind() == new.kind() => {
+            StagedStatus::Modified
+        }
+        (b"T", old, new)
+            if old != EntryMode::Absent && new != EntryMode::Absent && old.kind() != new.kind() =>
+        {
+            StagedStatus::TypeChanged
+        }
+        _ => return None,
+    };
+    Some((old_mode, new_mode, status))
+}
+
+fn valid_staged_id(id: &[u8], mode: EntryMode) -> bool {
+    id.iter().all(u8::is_ascii_hexdigit)
+        && id.iter().all(|&byte| byte == b'0') == (mode == EntryMode::Absent)
+}
+
 fn run_git(
     cwd: &Path,
     args: &[&str],
     extra_env: &[(String, String)],
 ) -> Result<String, GitExecError> {
+    let bytes = run_git_bytes(cwd, args, extra_env)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_git_bytes(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(String, String)],
+) -> Result<Vec<u8>, GitExecError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -455,7 +641,7 @@ fn run_git(
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(output.stdout)
 }
 
 fn run_git_with_stdin(
@@ -503,6 +689,47 @@ fn run_git_with_stdin(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    #[test]
+    fn staged_raw_records_preserve_path_bytes_and_reject_bad_frames() {
+        let deleted_link = ":120000 000000 1111111111111111111111111111111111111111 0000000000000000000000000000000000000000 D";
+        let record = [deleted_link.as_bytes(), b"\0dir/line\nwith\xffbytes\0"].concat();
+        let changes = super::parse_staged_changes(&record).expect("parse raw diff");
+        assert_eq!(
+            changes,
+            [super::StagedChange {
+                old_mode: super::EntryMode::Symlink,
+                new_mode: super::EntryMode::Absent,
+                status: super::StagedStatus::Deleted,
+                path: b"dir/line\nwith\xffbytes".to_vec(),
+            }]
+        );
+        assert!(super::parse_staged_changes(&record[..record.len() - 1]).is_err());
+        assert!(super::parse_staged_changes(&[deleted_link.as_bytes(), b"\0"].concat()).is_err());
+        assert!(super::parse_staged_changes(&[deleted_link.as_bytes(), b"\0\0"].concat()).is_err());
+        assert!(
+            super::parse_staged_changes(
+                &[
+                    deleted_link.replace(" D", " R100").as_bytes(),
+                    b"\0source\0destination\0",
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_staged_changes(
+                &[
+                    deleted_link.replace("000000 ", "100644 ").as_bytes(),
+                    b"\0path\0",
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(super::nul_fields(b"first\0last", "git ls-files").is_err());
+        assert!(super::nul_fields(b"first\0\0last\0", "git ls-files").is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -5,7 +5,7 @@
 
 use thiserror::Error;
 
-use crate::{AgentIdentity, RepositoryRef};
+use crate::{AgentIdentity, RepositoryRef, escape_repository_path};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PolicyEffect {
@@ -48,7 +48,7 @@ pub struct PolicyContext {
     pub agent: AgentIdentity,
     pub repository: RepositoryRef,
     pub target_branch: String,
-    pub touched_paths: Vec<String>,
+    pub touched_paths: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Error)]
@@ -135,10 +135,13 @@ pub fn evaluate(
     // Check protected paths
     for touched in &context.touched_paths {
         for protected in &config.protected_paths {
-            if touched.starts_with(protected.as_str()) || touched == protected.trim_end_matches('/')
+            if touched.starts_with(protected.as_bytes())
+                || touched == protected.trim_end_matches('/').as_bytes()
             {
                 deny_reasons.push(format!(
-                    "path '{touched}' is under protected path '{protected}'"
+                    "path '{}' is under protected path '{}'",
+                    escape_repository_path(touched),
+                    escape_repository_path(protected.as_bytes()),
                 ));
             }
         }
@@ -173,7 +176,10 @@ mod tests {
                 owner: "org".to_string(),
             },
             target_branch: branch.to_string(),
-            touched_paths: paths.into_iter().map(String::from).collect(),
+            touched_paths: paths
+                .into_iter()
+                .map(|path| path.as_bytes().to_vec())
+                .collect(),
         }
     }
 

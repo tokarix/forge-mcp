@@ -1709,27 +1709,56 @@ pub struct OpenChangeRequestResponse {
 ///
 /// Returns a description of the violation if the path is unsafe.
 pub fn validate_repository_path(path: &str) -> Result<(), String> {
-    if path.is_empty() {
-        return Err("path must not be empty".to_string());
-    }
-    if path != path.trim() {
-        return Err("path must not have leading or trailing whitespace".to_string());
-    }
-    if path.starts_with('/') {
-        return Err("absolute paths are not allowed".to_string());
-    }
-    if path.contains('\0') {
-        return Err("path must not contain null bytes".to_string());
-    }
-    if path.contains('\\') {
-        return Err("backslash separators are not allowed".to_string());
-    }
-    for component in path.split('/') {
-        if component == ".." {
-            return Err("path must not contain '..' components".to_string());
-        }
-    }
-    Ok(())
+    validate_repository_path_bytes(path.as_bytes())
+}
+
+/// Validates a repository path without requiring UTF-8.
+///
+/// # Errors
+///
+/// Returns a description of the violation if the path is unsafe.
+pub fn validate_repository_path_bytes(path: &[u8]) -> Result<(), String> {
+    let violation = if path.is_empty() {
+        "path must not be empty"
+    } else if has_boundary_whitespace(path) {
+        "path must not have leading or trailing whitespace"
+    } else if path.starts_with(b"/") {
+        "absolute paths are not allowed"
+    } else if path.contains(&0) {
+        "path must not contain null bytes"
+    } else if path.contains(&b'\\') {
+        "backslash separators are not allowed"
+    } else if path.split(|&byte| byte == b'/').any(|part| part == b"..") {
+        "path must not contain '..' components"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{}: {violation}", escape_repository_path(path)))
+}
+
+fn has_boundary_whitespace(path: &[u8]) -> bool {
+    path.utf8_chunks()
+        .next()
+        .and_then(|chunk| chunk.valid().chars().next())
+        .is_some_and(char::is_whitespace)
+        || path.utf8_chunks().last().is_some_and(|chunk| {
+            chunk.invalid().is_empty()
+                && chunk
+                    .valid()
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+        })
+}
+
+/// Escapes a path reversibly for single-line diagnostics.
+#[must_use]
+pub fn escape_repository_path(path: &[u8]) -> String {
+    path.iter()
+        .copied()
+        .flat_map(std::ascii::escape_default)
+        .map(char::from)
+        .collect()
 }
 
 /// Safe, operation-specific metadata for repository file failures.
@@ -2634,6 +2663,21 @@ mod tests {
         assert!(validate_repository_path("   ").is_err());
         assert!(validate_repository_path(" README.md").is_err());
         assert!(validate_repository_path("README.md ").is_err());
+    }
+
+    #[test]
+    fn byte_paths_reject_unicode_boundary_whitespace_with_non_utf8_names() {
+        use super::validate_repository_path_bytes;
+
+        for path in [
+            b"\xc2\xa0pkg/\xff".as_slice(),
+            b"pkg/\xff\xe2\x80\x83",
+            b"\xff\n",
+        ] {
+            assert!(validate_repository_path_bytes(path).is_err());
+        }
+        assert!(validate_repository_path_bytes(b"pkg/\xff").is_ok());
+        assert!(validate_repository_path_bytes(b"pkg/non\xc2\xa0breaking/\xff").is_ok());
     }
 
     #[test]

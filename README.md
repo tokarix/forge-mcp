@@ -16,7 +16,11 @@ MCP tools:
 
 Write safety:
 
-- Diff validation rejects binary files, symlinks, submodules, path traversal, oversized patches
+- Diff validation checks Git patch structure and authorizes every source and destination.
+  The staged index is checked again before publication. A tracked symlink may be
+  deleted when its path and descendants are absent from the final index. Binary
+  patches, symlink creation or modification, submodules, path traversal, and
+  oversized patches are rejected.
 - `commit_patch` only accepts git diff format; generate patches with `git diff --no-ext-diff --binary` or `git show`, not hand-written traditional unified diffs
 - The server validates and applies patches in a clean clone of the base branch
 - Policy engine enforces branch prefix (`agent/`) and protected path rejection

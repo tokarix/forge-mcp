@@ -859,24 +859,12 @@ pub async fn post_patches(
     let diff_result = domain::diff::validate_diff(&body.patch)
         .map_err(|e| map_service_error(ServiceError::Validation(e.to_string())))?;
 
-    let touched_paths: Vec<String> = diff_result
-        .files
-        .iter()
-        .flat_map(|f| {
-            let mut paths = vec![f.path.clone()];
-            if let Some(ref source) = f.source_path {
-                paths.push(source.clone());
-            }
-            paths
-        })
-        .collect();
-
     let policy_context = domain::policy::PolicyContext {
         action: "commit_patch".to_string(),
         agent: identity.clone(),
         repository: repo_ref(&path.forge, &path.owner, &path.repo, forge),
         target_branch: body.new_branch.clone(),
-        touched_paths,
+        touched_paths: diff_result.paths().map(<[u8]>::to_vec).collect(),
     };
     let decision = domain::policy::evaluate(&policy, &policy_context)
         .map_err(|e| map_service_error(ServiceError::Validation(e.to_string())))?;

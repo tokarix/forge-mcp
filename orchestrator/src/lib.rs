@@ -1,9 +1,11 @@
 //! Workflow orchestration for forge-mcp.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use audit::{AuditRecord, AuditSink};
+use domain::policy::{PolicyConfig, PolicyContext};
 use domain::{
     AddIssueDependencyRequest, AddIssueLabelRequest, AssignIssueRequest, BranchDetails,
     ChangeRequest, ChangeRequestCiDetails, ChangeRequestComment, ChangeRequestCommentDetail,
@@ -17,9 +19,11 @@ use domain::{
     ReadRepositoryFileResponse, RebaseBranchRequest, RebaseBranchResponse,
     RemoveIssueDependencyRequest, RemoveIssueLabelRequest, RepositoryReadService,
     ScheduleAutoMergeRequest, ServiceError, SubmitChangeRequestReviewRequest,
-    UpdateChangeRequestRequest, UpdateIssueRequest, validate_repository_path,
+    UpdateChangeRequestRequest, UpdateIssueRequest, escape_repository_path,
+    validate_repository_path, validate_repository_path_bytes,
 };
 use forge::ForgeAdapter;
+use git_exec::{EntryMode, StagedIndex, StagedStatus};
 
 /// Resolves the committer identity for git operations.
 ///
@@ -53,6 +57,91 @@ fn sanitize_commit_message(message: &str) -> String {
     }
 
     lines.join("\n")
+}
+
+fn check_patch_policy(policy: &PolicyConfig, context: &PolicyContext) -> Result<(), ServiceError> {
+    let decision = domain::policy::evaluate(policy, context)
+        .map_err(|error| ServiceError::Validation(error.to_string()))?;
+    if !decision.is_allowed() {
+        return Err(ServiceError::PolicyDenied {
+            reasons: decision.reasons.join("; "),
+        });
+    }
+    Ok(())
+}
+
+fn validate_staged_patch(
+    staged: &StagedIndex,
+    context: &mut PolicyContext,
+    policy: &PolicyConfig,
+    expected_link_deletions: &HashSet<Vec<u8>>,
+) -> Result<(), ServiceError> {
+    let declared: HashSet<&[u8]> = context.touched_paths.iter().map(Vec::as_slice).collect();
+    let mut actual_paths = Vec::with_capacity(staged.changes.len());
+    for change in &staged.changes {
+        validate_repository_path_bytes(&change.path).map_err(ServiceError::Validation)?;
+        if !declared.contains(change.path.as_slice()) {
+            return Err(ServiceError::Validation(format!(
+                "staged path was not declared by the patch: '{}'",
+                escape_repository_path(&change.path),
+            )));
+        }
+        actual_paths.push(change.path.clone());
+    }
+    context.touched_paths = actual_paths;
+    check_patch_policy(policy, context)?;
+    verify_staged_modes(staged, expected_link_deletions)
+}
+
+fn verify_staged_modes(
+    staged: &StagedIndex,
+    expected_link_deletions: &HashSet<Vec<u8>>,
+) -> Result<(), ServiceError> {
+    let mut deleted_links = HashSet::new();
+    for change in &staged.changes {
+        let modes = [change.old_mode, change.new_mode];
+        if modes.contains(&EntryMode::Gitlink) {
+            return Err(ServiceError::Validation(format!(
+                "staged submodule change at '{}'",
+                escape_repository_path(&change.path),
+            )));
+        }
+        if modes.contains(&EntryMode::Symlink) {
+            if (change.status, modes)
+                != (
+                    StagedStatus::Deleted,
+                    [EntryMode::Symlink, EntryMode::Absent],
+                )
+                || !expected_link_deletions.contains(&change.path)
+            {
+                return Err(ServiceError::Validation(format!(
+                    "staged change is not a declared symlink deletion: '{}'",
+                    escape_repository_path(&change.path),
+                )));
+            }
+            deleted_links.insert(change.path.as_slice());
+        }
+    }
+    for path in expected_link_deletions {
+        if !deleted_links.contains(path.as_slice()) {
+            return Err(ServiceError::Validation(format!(
+                "declared symlink deletion missing from staged changes: '{}'",
+                escape_repository_path(path),
+            )));
+        }
+        if staged.paths.iter().any(|entry| {
+            entry == path
+                || entry
+                    .strip_prefix(path.as_slice())
+                    .is_some_and(|rest| rest.starts_with(b"/"))
+        }) {
+            return Err(ServiceError::Validation(format!(
+                "declared symlink deletion left an entry or descendants in the index: '{}'",
+                escape_repository_path(path),
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn map_file_read_error(error: forge::ForgeError) -> ServiceError {
@@ -1195,34 +1284,22 @@ where
         let diff_result = domain::diff::validate_diff(&request.patch)
             .map_err(|e| ServiceError::Validation(e.to_string()))?;
 
-        let touched_paths: Vec<String> = diff_result
+        let expected_link_deletions = diff_result
             .files
             .iter()
-            .flat_map(|f| {
-                let mut paths = vec![f.path.clone()];
-                if let Some(ref source) = f.source_path {
-                    paths.push(source.clone());
-                }
-                paths
-            })
+            .filter(|file| file.deletes_symlink)
+            .map(|file| file.path.clone())
             .collect();
 
-        // 2. Evaluate policy
-        let policy_context = domain::policy::PolicyContext {
+        // 2. Evaluate policy on every path named by the patch.
+        let mut policy_context = PolicyContext {
             action: "commit_patch".to_string(),
             agent: request.agent.clone(),
             repository: request.repository.clone(),
             target_branch: request.new_branch.clone(),
-            touched_paths,
+            touched_paths: diff_result.paths().map(<[u8]>::to_vec).collect(),
         };
-        let decision = domain::policy::evaluate(&authorized.policy, &policy_context)
-            .map_err(|e| ServiceError::Validation(e.to_string()))?;
-
-        if !decision.is_allowed() {
-            return Err(ServiceError::PolicyDenied {
-                reasons: decision.reasons.join("; "),
-            });
-        }
+        check_patch_policy(&authorized.policy, &policy_context)?;
 
         // 2b. Safety: existing_branch requires a configured branch_prefix
         if request.existing_branch && authorized.policy.branch_prefix.is_none() {
@@ -1267,24 +1344,34 @@ where
         let token = credential.token.clone();
 
         let git_result = tokio::task::spawn_blocking(move || {
+            let git_error =
+                |error: git_exec::GitExecError| ServiceError::GitExec(error.to_string());
             let workspace = git_exec::GitWorkspace::clone_repo(
                 &clone_url,
                 &clone_branch,
                 token.as_deref(),
                 true,
-            )?;
+            )
+            .map_err(git_error)?;
             if !existing {
-                workspace.create_branch(&new_branch)?;
+                workspace.create_branch(&new_branch).map_err(git_error)?;
             }
-            workspace.apply_patch(&patch)?;
-            let result =
-                workspace.commit(&commit_message, &commit_author.name, &commit_author.email)?;
-            workspace.push_branch(&new_branch)?;
-            Ok::<_, git_exec::GitExecError>(result)
+            workspace.apply_patch(&patch).map_err(git_error)?;
+            let staged = workspace.staged_index().map_err(git_error)?;
+            validate_staged_patch(
+                &staged,
+                &mut policy_context,
+                &authorized.policy,
+                &expected_link_deletions,
+            )?;
+            let result = workspace
+                .commit(&commit_message, &commit_author.name, &commit_author.email)
+                .map_err(git_error)?;
+            workspace.push_branch(&new_branch).map_err(git_error)?;
+            Ok::<_, ServiceError>(result)
         })
         .await
-        .map_err(|e| ServiceError::GitExec(e.to_string()))?
-        .map_err(|e| ServiceError::GitExec(e.to_string()))?;
+        .map_err(|e| ServiceError::GitExec(e.to_string()))??;
 
         Ok(domain::CommitPatchResponse {
             branch: request.new_branch,
@@ -1998,6 +2085,8 @@ where
     clippy::unimplemented
 )]
 mod tests {
+    #[cfg(unix)]
+    mod patch_tests;
     mod reword_tests;
     use std::sync::{Arc, Mutex};
 
