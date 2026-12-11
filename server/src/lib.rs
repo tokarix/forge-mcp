@@ -71,6 +71,7 @@ use utoipa_scalar::{Scalar, Servable};
         api::CiLogFragmentResult,
         api::CiStepLogStatusResult,
         api::CiStepLogDiagnosticResult,
+        api::GitHubActionsCheckResult,
         api::RepositoryCiStepLogsResult,
         api::CiStepLogSourceResult,
         api::CiStepLogRepresentationResult,

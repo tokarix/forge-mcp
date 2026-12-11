@@ -3268,6 +3268,7 @@ mod tests {
                     head_sha: head_sha.clone(),
                     state: domain::CommitStatusState::Success,
                     details: vec![domain::CiCheckDetail {
+                        github_actions: None,
                         context: "ci/test".to_string(),
                         description: "passed".to_string(),
                         state: domain::CommitStatusState::Success,
@@ -3297,6 +3298,7 @@ mod tests {
                     head_sha: head_sha.clone(),
                     state: domain::CommitStatusState::Failure,
                     details: vec![domain::CiCheckDetail {
+                        github_actions: None,
                         context: "ci/test".to_string(),
                         description: "failed".to_string(),
                         state: domain::CommitStatusState::Failure,
@@ -3326,6 +3328,7 @@ mod tests {
                     head_sha: head_sha.clone(),
                     state: domain::CommitStatusState::Error,
                     details: vec![domain::CiCheckDetail {
+                        github_actions: None,
                         context: "ci/test".to_string(),
                         description: "error".to_string(),
                         state: domain::CommitStatusState::Error,
@@ -3355,6 +3358,7 @@ mod tests {
                     head_sha: head_sha.clone(),
                     state: domain::CommitStatusState::Pending,
                     details: vec![domain::CiCheckDetail {
+                        github_actions: None,
                         context: "ci/test".to_string(),
                         description: "running".to_string(),
                         state: domain::CommitStatusState::Pending,

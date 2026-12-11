@@ -2482,6 +2482,7 @@ impl ForgeAdapter for ForgejoAdapter {
             };
 
             details.push(domain::CiCheckDetail {
+                github_actions: None,
                 context: status.context,
                 description: status.description,
                 state: status.state,

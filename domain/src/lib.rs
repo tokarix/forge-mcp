@@ -1227,6 +1227,33 @@ pub struct CiCheckDetail {
     pub state: CommitStatusState,
     pub target_url: String,
     pub resolution: CiResolution,
+    /// Optional GitHub Actions discovery, independent of failure excerpts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_actions: Option<GitHubActionsCheck>,
+}
+
+/// Validated GitHub Actions identity or a safe reason a check has no selector.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum GitHubActionsCheck {
+    /// A job bound to this check run, suite, and response head commit.
+    Correlated {
+        /// Workflow run ID.
+        run_id: u64,
+        /// Attempt that contains this job.
+        run_attempt: u64,
+        /// Actions job ID for the repository log tool.
+        job_id: u64,
+        /// GitHub Checks API ID.
+        check_run_id: u64,
+    },
+    /// The check could not be tied to a single Actions job.
+    Unavailable {
+        /// Stable reason code.
+        code: String,
+        /// Bounded explanation safe to share with the caller.
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -2954,6 +2981,7 @@ mod tests {
             head_sha: "abc123".to_string(),
             state: CommitStatusState::Failure,
             details: vec![CiCheckDetail {
+                github_actions: None,
                 context: "build".to_string(),
                 description: "failed".to_string(),
                 state: CommitStatusState::Failure,

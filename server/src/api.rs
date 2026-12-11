@@ -262,6 +262,44 @@ pub struct CiCheckDetailResult {
     pub state: String,
     pub target_url: String,
     pub resolution: CiResolutionResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_actions: Option<GitHubActionsCheckResult>,
+}
+
+/// GitHub Actions job discovery, independent of failure excerpts.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum GitHubActionsCheckResult {
+    /// Verified workflow and job selector.
+    Correlated {
+        run_id: u64,
+        run_attempt: u64,
+        job_id: u64,
+        check_run_id: u64,
+    },
+    /// Safe explanation for missing identity.
+    Unavailable { code: String, message: String },
+}
+
+impl From<domain::GitHubActionsCheck> for GitHubActionsCheckResult {
+    fn from(value: domain::GitHubActionsCheck) -> Self {
+        match value {
+            domain::GitHubActionsCheck::Correlated {
+                run_id,
+                run_attempt,
+                job_id,
+                check_run_id,
+            } => Self::Correlated {
+                run_id,
+                run_attempt,
+                job_id,
+                check_run_id,
+            },
+            domain::GitHubActionsCheck::Unavailable { code, message } => {
+                Self::Unavailable { code, message }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]

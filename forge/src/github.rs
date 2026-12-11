@@ -1,5 +1,9 @@
 //! GitHub REST and GraphQL API adapter.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use base64::Engine;
 use domain::{
@@ -12,9 +16,6 @@ use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sha2::Sha256;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 pub use crate::github_app::{GitHubAppConfig, GitHubAppCredential};
 
@@ -119,14 +120,39 @@ impl GitHubActionsResolutionLimits {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActionsErrorKind {
+    InconsistentData,
+    RetrievalLimit,
+    DownloadFailed,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+}
+
 #[derive(Clone, Debug)]
-struct ActionsError(String);
+struct ActionsError(String, ActionsErrorKind);
 
 type CachedActionsResult<T> = Result<Arc<T>, ActionsError>;
 
 impl ActionsError {
+    fn inconsistent(message: String) -> Self {
+        Self(message, ActionsErrorKind::InconsistentData)
+    }
+
     fn limit(name: &str) -> Self {
-        Self(format!("GitHub Actions {name} limit exhausted"))
+        Self(
+            format!("GitHub Actions {name} limit exhausted"),
+            ActionsErrorKind::RetrievalLimit,
+        )
+    }
+
+    fn download(message: String) -> Self {
+        Self(message, ActionsErrorKind::DownloadFailed)
+    }
+
+    fn missing(message: String) -> Self {
+        Self(message, ActionsErrorKind::NotFound)
     }
 }
 
@@ -1063,7 +1089,6 @@ struct GitHubCheckApp {
 #[derive(Clone, Debug, Deserialize)]
 struct GitHubWorkflowRuns {
     total_count: u64,
-    #[serde(default)]
     workflow_runs: Vec<GitHubWorkflowRun>,
 }
 
@@ -1079,7 +1104,6 @@ struct GitHubWorkflowRun {
 #[derive(Clone, Debug, Deserialize)]
 struct GitHubWorkflowJobs {
     total_count: u64,
-    #[serde(default)]
     jobs: Vec<GitHubWorkflowJob>,
 }
 
@@ -1087,6 +1111,7 @@ struct GitHubWorkflowJobs {
 struct GitHubWorkflowJob {
     id: u64,
     run_id: u64,
+    run_attempt: Option<u64>,
     head_sha: String,
     name: String,
     conclusion: Option<String>,
@@ -1138,11 +1163,29 @@ fn aggregate_statuses(statuses: &[domain::CommitStatus]) -> domain::CommitStatus
     }
 }
 
+struct CorrelatedActionsJob {
+    run: GitHubWorkflowRun,
+    jobs: Arc<Vec<GitHubWorkflowJob>>,
+    index: usize,
+    check_run_id: u64,
+}
+
+impl CorrelatedActionsJob {
+    fn selector(&self) -> domain::GitHubActionsCheck {
+        domain::GitHubActionsCheck::Correlated {
+            run_id: self.run.id,
+            run_attempt: self.run.run_attempt,
+            job_id: self.jobs[self.index].id,
+            check_run_id: self.check_run_id,
+        }
+    }
+}
+
 struct GitHubActionsResolver<'a> {
     adapter: &'a GitHubAdapter,
     repository: &'a RepositoryRef,
-    head_sha: &'a str,
-    credential: &'a ForgeCredential,
+    head_sha: Option<&'a str>,
+    token: Option<String>,
     limits: GitHubActionsResolutionLimits,
     budget: GitHubActionsResolutionBudget,
     runs: HashMap<u64, CachedActionsResult<GitHubWorkflowRun>>,
@@ -1154,8 +1197,8 @@ impl<'a> GitHubActionsResolver<'a> {
     fn new(
         adapter: &'a GitHubAdapter,
         repository: &'a RepositoryRef,
-        head_sha: &'a str,
-        credential: &'a ForgeCredential,
+        head_sha: Option<&'a str>,
+        credential: &ForgeCredential,
         limits: GitHubActionsResolutionLimits,
     ) -> Result<Self, ForgeError> {
         let limits = limits.validate()?;
@@ -1166,7 +1209,7 @@ impl<'a> GitHubActionsResolver<'a> {
             adapter,
             repository,
             head_sha,
-            credential,
+            token: adapter.effective_token(credential),
             limits,
             budget: GitHubActionsResolutionBudget {
                 deadline,
@@ -1222,8 +1265,7 @@ impl<'a> GitHubActionsResolver<'a> {
             "authenticated request count",
         )?;
         let timeout = self.remaining()?;
-        self.adapter
-            .request(builder.timeout(timeout), self.credential)
+        GitHubAdapter::authenticate(builder.timeout(timeout), self.token.as_deref())
             .send()
             .await
             .map_err(|error| {
@@ -1233,24 +1275,40 @@ impl<'a> GitHubActionsResolver<'a> {
                 } else {
                     "failed"
                 };
-                ActionsError(format!("GitHub Actions {phase} request {failure}"))
+                ActionsError::download(format!("GitHub Actions {phase} request {failure}"))
             })
     }
 
-    fn response_status(response: &reqwest::Response, phase: &str) -> Result<(), ActionsError> {
-        if response.status() == StatusCode::FORBIDDEN {
-            return Err(ActionsError(
-                "GitHub Actions access was denied; grant Actions: read and re-approve the installation"
-                    .to_string(),
-            ));
-        }
-        if !response.status().is_success() {
-            return Err(ActionsError(format!(
-                "GitHub Actions {phase} returned status {}",
-                response.status()
-            )));
-        }
-        Ok(())
+    fn api_status_error(response: &reqwest::Response, phase: &str) -> ActionsError {
+        let status = response.status();
+        let kind = match status {
+            StatusCode::TOO_MANY_REQUESTS => ActionsErrorKind::RateLimited,
+            StatusCode::FORBIDDEN
+                if response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0")
+                    || response
+                        .headers()
+                        .contains_key(reqwest::header::RETRY_AFTER) =>
+            {
+                ActionsErrorKind::RateLimited
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return ActionsError(
+                    format!(
+                        "GitHub Actions {phase} access was denied. Grant Actions: read and re-approve the installation"
+                    ),
+                    ActionsErrorKind::PermissionDenied,
+                );
+            }
+            StatusCode::NOT_FOUND => ActionsErrorKind::NotFound,
+            _ => ActionsErrorKind::DownloadFailed,
+        };
+        ActionsError(
+            format!("GitHub Actions {phase} returned status {status}"),
+            kind,
+        )
     }
 
     async fn read_json<T: DeserializeOwned>(
@@ -1258,7 +1316,9 @@ impl<'a> GitHubActionsResolver<'a> {
         mut response: reqwest::Response,
         phase: &str,
     ) -> Result<T, ActionsError> {
-        Self::response_status(&response, phase)?;
+        if !response.status().is_success() {
+            return Err(Self::api_status_error(&response, phase));
+        }
         let remaining_total = self
             .limits
             .json_total_bytes
@@ -1287,7 +1347,9 @@ impl<'a> GitHubActionsResolver<'a> {
                     } else {
                         "failed"
                     };
-                    ActionsError(format!("GitHub Actions {phase} response stream {failure}"))
+                    ActionsError::inconsistent(format!(
+                        "GitHub Actions {phase} response stream {failure}"
+                    ))
                 })?;
             let Some(chunk) = chunk else { break };
             let next_page = bytes
@@ -1309,8 +1371,9 @@ impl<'a> GitHubActionsResolver<'a> {
                 .map_err(|_| ActionsError::limit("JSON allocation"))?;
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|_| ActionsError(format!("GitHub Actions {phase} returned malformed JSON")))
+        serde_json::from_slice(&bytes).map_err(|_| {
+            ActionsError::inconsistent(format!("GitHub Actions {phase} returned malformed JSON"))
+        })
     }
 
     async fn workflow_run(
@@ -1336,7 +1399,7 @@ impl<'a> GitHubActionsResolver<'a> {
         let next = next_page_from_link_header(headers)
             .and_then(|next| validate_next_page(page, next))
             .map_err(|_| {
-                ActionsError(format!(
+                ActionsError::inconsistent(format!(
                     "GitHub Actions returned an invalid {collection} Link header"
                 ))
             })?;
@@ -1346,10 +1409,43 @@ impl<'a> GitHubActionsResolver<'a> {
         Ok(next)
     }
 
+    fn validate_collection_total(
+        declared: u64,
+        allowance: usize,
+        expected: &mut Option<usize>,
+        received: usize,
+        new_records: usize,
+        collection: &str,
+    ) -> Result<(), ActionsError> {
+        let total = usize::try_from(declared).map_err(|_| ActionsError::limit(collection))?;
+        if total > allowance {
+            return Err(ActionsError::limit(collection));
+        }
+        if *expected.get_or_insert(total) != total {
+            return Err(ActionsError::inconsistent(format!(
+                "GitHub Actions changed {collection} total_count between pages"
+            )));
+        }
+        if received
+            .checked_add(new_records)
+            .is_none_or(|count| count > total)
+        {
+            return Err(ActionsError::inconsistent(format!(
+                "GitHub Actions exceeded the declared {collection} total_count"
+            )));
+        }
+        Ok(())
+    }
+
     async fn fetch_workflow_run(
         &mut self,
         suite_id: u64,
     ) -> Result<Arc<GitHubWorkflowRun>, ActionsError> {
+        let head_sha = self.head_sha.filter(|sha| !sha.is_empty()).ok_or_else(|| {
+            ActionsError::inconsistent(
+                "GitHub Actions discovery requires the exact PR head".to_string(),
+            )
+        })?;
         let endpoint = format!(
             "{}/repos/{}/actions/runs",
             self.adapter.api_base(),
@@ -1369,7 +1465,7 @@ impl<'a> GitHubActionsResolver<'a> {
                 .send_authenticated(
                     self.adapter.client.get(&endpoint).query(&[
                         ("check_suite_id", suite_id.to_string()),
-                        ("head_sha", self.head_sha.to_string()),
+                        ("head_sha", head_sha.to_string()),
                         ("per_page", PAGE_SIZE.to_string()),
                         ("page", page.to_string()),
                     ]),
@@ -1389,34 +1485,26 @@ impl<'a> GitHubActionsResolver<'a> {
                 self.limits.workflow_runs,
                 "workflow-run record",
             )?;
-            let total = usize::try_from(wrapper.total_count)
-                .map_err(|_| ActionsError::limit("workflow-run record"))?;
-            if total > allowance {
-                return Err(ActionsError::limit("workflow-run record"));
-            }
-            if expected_total.is_some_and(|expected| expected != total) {
-                return Err(ActionsError(
-                    "GitHub Actions changed workflow-run total_count between pages".to_string(),
-                ));
-            }
-            expected_total.get_or_insert(total);
-            if runs
-                .len()
-                .checked_add(wrapper.workflow_runs.len())
-                .is_none_or(|count| count > total)
-            {
-                return Err(ActionsError(
-                    "GitHub Actions exceeded the declared workflow-run total_count".to_string(),
-                ));
-            }
+            Self::validate_collection_total(
+                wrapper.total_count,
+                allowance,
+                &mut expected_total,
+                runs.len(),
+                wrapper.workflow_runs.len(),
+                "workflow-run record",
+            )?;
             for run in &wrapper.workflow_runs {
                 if !ids.insert(run.id) {
-                    return Err(ActionsError(
+                    return Err(ActionsError::inconsistent(
                         "GitHub Actions returned a duplicate workflow-run ID".to_string(),
                     ));
                 }
-                if run.check_suite_id != suite_id || run.head_sha != self.head_sha {
-                    return Err(ActionsError(format!(
+                if run.id == 0
+                    || run.run_attempt == 0
+                    || run.check_suite_id != suite_id
+                    || run.head_sha != head_sha
+                {
+                    return Err(ActionsError::inconsistent(format!(
                         "GitHub Actions workflow-run correlation failed for suite {suite_id}"
                     )));
                 }
@@ -1428,46 +1516,70 @@ impl<'a> GitHubActionsResolver<'a> {
             page = next;
         }
         if Some(runs.len()) != expected_total {
-            return Err(ActionsError(
+            return Err(ActionsError::inconsistent(
                 "GitHub Actions returned an incomplete workflow-run collection".to_string(),
             ));
         }
-        runs.into_iter()
-            .max_by_key(|run| (run.run_attempt, run.id))
-            .map(Arc::new)
-            .ok_or_else(|| {
-                ActionsError(format!(
-                    "GitHub Actions found no workflow run for suite {suite_id} and the requested commit"
-                ))
-            })
+        if runs.len() > 1 {
+            return Err(ActionsError::inconsistent(format!(
+                "GitHub Actions found multiple workflow runs for suite {suite_id} and the requested commit"
+            )));
+        }
+        runs.pop().map(Arc::new).ok_or_else(|| {
+            ActionsError::missing(format!(
+                "GitHub Actions found no workflow run for suite {suite_id} and the requested commit"
+            ))
+        })
     }
 
     async fn workflow_jobs(
         &mut self,
-        run: &GitHubWorkflowRun,
+        run_id: u64,
+        run_attempt: u64,
     ) -> Result<Arc<Vec<GitHubWorkflowJob>>, ActionsError> {
-        let key = (run.id, run.run_attempt);
+        let key = (run_id, run_attempt);
         if let Some(cached) = self.jobs.get(&key) {
             return cached.clone();
         }
         if self.jobs.len() >= self.limits.job_lookups {
             return Err(ActionsError::limit("distinct run-attempt job lookup"));
         }
-        let result = self.fetch_workflow_jobs(run).await;
+        let result = self.fetch_workflow_jobs(run_id, run_attempt).await;
         self.jobs.insert(key, result.clone());
         result
     }
 
+    fn charge_job_page(&mut self, jobs: &[GitHubWorkflowJob]) -> Result<(), ActionsError> {
+        let records = Self::checked_charge(
+            &mut self.budget.workflow_jobs,
+            jobs.len(),
+            self.limits.workflow_jobs,
+            "workflow-job record",
+        );
+        let steps = jobs
+            .iter()
+            .try_fold(0_usize, |total, job| total.checked_add(job.steps.len()))
+            .ok_or_else(|| ActionsError::limit("job-step record"))?;
+        let steps = Self::checked_charge(
+            &mut self.budget.job_steps,
+            steps,
+            self.limits.job_steps,
+            "job-step record",
+        );
+        records.and(steps)
+    }
+
     async fn fetch_workflow_jobs(
         &mut self,
-        run: &GitHubWorkflowRun,
+        run_id: u64,
+        run_attempt: u64,
     ) -> Result<Arc<Vec<GitHubWorkflowJob>>, ActionsError> {
         let endpoint = format!(
             "{}/repos/{}/actions/runs/{}/attempts/{}/jobs",
             self.adapter.api_base(),
             GitHubAdapter::repo_path(self.repository),
-            run.id,
-            run.run_attempt
+            run_id,
+            run_attempt
         );
         let allowance = self
             .limits
@@ -1477,7 +1589,7 @@ impl<'a> GitHubActionsResolver<'a> {
         let mut page = 1_u64;
         let mut expected_total = None;
         let mut ids = HashSet::new();
-        let mut jobs = Vec::new();
+        let mut jobs = Vec::<GitHubWorkflowJob>::new();
         for _ in 0..MAX_PAGES {
             let response = self
                 .send_authenticated(
@@ -1485,63 +1597,47 @@ impl<'a> GitHubActionsResolver<'a> {
                         ("per_page", PAGE_SIZE.to_string()),
                         ("page", page.to_string()),
                     ]),
-                    &format!("job lookup for run {} attempt {}", run.id, run.run_attempt),
+                    &format!("job lookup for run {run_id} attempt {run_attempt}"),
                 )
                 .await?;
             let headers = response.headers().clone();
             let wrapper: GitHubWorkflowJobs = self
                 .read_json(
                     response,
-                    &format!("job lookup for run {} attempt {}", run.id, run.run_attempt),
+                    &format!("job lookup for run {run_id} attempt {run_attempt}"),
                 )
                 .await?;
-            Self::checked_charge(
-                &mut self.budget.workflow_jobs,
+            self.charge_job_page(&wrapper.jobs)?;
+            Self::validate_collection_total(
+                wrapper.total_count,
+                allowance,
+                &mut expected_total,
+                jobs.len(),
                 wrapper.jobs.len(),
-                self.limits.workflow_jobs,
                 "workflow-job record",
             )?;
-            let step_count = wrapper
-                .jobs
-                .iter()
-                .try_fold(0_usize, |total, job| total.checked_add(job.steps.len()))
-                .ok_or_else(|| ActionsError::limit("job-step record"))?;
-            Self::checked_charge(
-                &mut self.budget.job_steps,
-                step_count,
-                self.limits.job_steps,
-                "job-step record",
-            )?;
-            let total = usize::try_from(wrapper.total_count)
-                .map_err(|_| ActionsError::limit("workflow-job record"))?;
-            if total > allowance {
-                return Err(ActionsError::limit("workflow-job record"));
-            }
-            if expected_total.is_some_and(|expected| expected != total) {
-                return Err(ActionsError(
-                    "GitHub Actions changed workflow-job total_count between pages".to_string(),
-                ));
-            }
-            expected_total.get_or_insert(total);
-            if jobs
-                .len()
-                .checked_add(wrapper.jobs.len())
-                .is_none_or(|count| count > total)
-            {
-                return Err(ActionsError(
-                    "GitHub Actions exceeded the declared workflow-job total_count".to_string(),
-                ));
-            }
             for job in &wrapper.jobs {
                 if !ids.insert(job.id) {
-                    return Err(ActionsError(
+                    return Err(ActionsError::inconsistent(
                         "GitHub Actions returned a duplicate workflow-job ID".to_string(),
                     ));
                 }
-                if job.run_id != run.id || job.head_sha != self.head_sha {
-                    return Err(ActionsError(format!(
-                        "GitHub Actions job correlation failed for run {} attempt {}",
-                        run.id, run.run_attempt
+                if job.id == 0
+                    || job.run_id != run_id
+                    || job
+                        .run_attempt
+                        .is_some_and(|attempt| attempt != run_attempt)
+                    || job.head_sha.is_empty()
+                    || self
+                        .head_sha
+                        .is_some_and(|head_sha| job.head_sha != head_sha)
+                    || jobs
+                        .first()
+                        .or_else(|| wrapper.jobs.first())
+                        .is_some_and(|first| first.head_sha != job.head_sha)
+                {
+                    return Err(ActionsError::inconsistent(format!(
+                        "GitHub Actions job correlation failed for run {run_id} attempt {run_attempt}"
                     )));
                 }
             }
@@ -1552,7 +1648,7 @@ impl<'a> GitHubActionsResolver<'a> {
             page = next;
         }
         if Some(jobs.len()) != expected_total {
-            return Err(ActionsError(
+            return Err(ActionsError::inconsistent(
                 "GitHub Actions returned an incomplete workflow-job collection".to_string(),
             ));
         }
@@ -1561,21 +1657,26 @@ impl<'a> GitHubActionsResolver<'a> {
 
     fn check_run_id_from_job_url(&self, value: &str) -> Result<u64, ActionsError> {
         let url = Url::parse(value).map_err(|_| {
-            ActionsError("GitHub Actions job contains a malformed check_run_url".to_string())
+            ActionsError::inconsistent(
+                "GitHub Actions job contains a malformed check_run_url".to_string(),
+            )
         })?;
-        let api = Url::parse(self.adapter.api_base())
-            .map_err(|_| ActionsError("configured GitHub API origin is invalid".to_string()))?;
+        let api = Url::parse(self.adapter.api_base()).map_err(|_| {
+            ActionsError::inconsistent("configured GitHub API origin is invalid".to_string())
+        })?;
         if !matches!(url.scheme(), "http" | "https")
             || url.username() != ""
             || url.password().is_some()
             || !same_url_origin(&url, &api)
         {
-            return Err(ActionsError(
+            return Err(ActionsError::inconsistent(
                 "GitHub Actions job check_run_url is outside the configured API origin".to_string(),
             ));
         }
         let invalid_path = || {
-            ActionsError("GitHub Actions job contains an unexpected check_run_url path".to_string())
+            ActionsError::inconsistent(
+                "GitHub Actions job contains an unexpected check_run_url path".to_string(),
+            )
         };
         // URL parsing can normalize dot segments, backslashes and whitespace.
         // Match the exact path supplied by GitHub as well as the parsed origin.
@@ -1621,7 +1722,9 @@ impl<'a> GitHubActionsResolver<'a> {
             .then(|| id.parse::<u64>().ok().filter(|id| *id > 0))
             .flatten()
             .ok_or_else(|| {
-                ActionsError("GitHub Actions job contains an invalid check-run ID".to_string())
+                ActionsError::inconsistent(
+                    "GitHub Actions job contains an invalid check-run ID".to_string(),
+                )
             })
     }
 
@@ -1657,25 +1760,25 @@ impl<'a> GitHubActionsResolver<'a> {
             )
             .await?;
         if response.status() == StatusCode::FORBIDDEN {
-            return Err(ActionsError(
+            return Err(ActionsError::inconsistent(
                 "GitHub Actions access was denied; grant Actions: read and re-approve the installation"
                     .to_string(),
             ));
         }
         if response.status() != StatusCode::FOUND {
-            return Err(ActionsError(format!(
+            return Err(ActionsError::inconsistent(format!(
                 "GitHub Actions job-log lookup for job {job_id} returned status {}",
                 response.status()
             )));
         }
         let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
         let location = locations.next().ok_or_else(|| {
-            ActionsError(format!(
+            ActionsError::inconsistent(format!(
                 "GitHub Actions job-log lookup for job {job_id} omitted Location"
             ))
         })?;
         if locations.next().is_some() {
-            return Err(ActionsError(format!(
+            return Err(ActionsError::inconsistent(format!(
                 "GitHub Actions job-log lookup for job {job_id} returned multiple Location headers"
             )));
         }
@@ -1684,12 +1787,13 @@ impl<'a> GitHubActionsResolver<'a> {
             .ok()
             .and_then(|value| Url::parse(value).ok())
             .ok_or_else(|| {
-                ActionsError(format!(
+                ActionsError::inconsistent(format!(
                     "GitHub Actions job-log lookup for job {job_id} returned an invalid destination"
                 ))
             })?;
-        let api = Url::parse(self.adapter.api_base())
-            .map_err(|_| ActionsError("configured GitHub API origin is invalid".to_string()))?;
+        let api = Url::parse(self.adapter.api_base()).map_err(|_| {
+            ActionsError::inconsistent("configured GitHub API origin is invalid".to_string())
+        })?;
         let destination = validate_signed_log_destination(&api, destination, job_id)?;
         Self::checked_charge(
             &mut self.budget.log_downloads,
@@ -1701,7 +1805,7 @@ impl<'a> GitHubActionsResolver<'a> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| {
-                ActionsError(format!(
+                ActionsError::inconsistent(format!(
                     "GitHub Actions could not prepare job-log download for job {job_id}"
                 ))
             })?;
@@ -1716,7 +1820,7 @@ impl<'a> GitHubActionsResolver<'a> {
                 } else {
                     "could not be prepared"
                 };
-                ActionsError(format!(
+                ActionsError::inconsistent(format!(
                     "GitHub Actions signed job-log request for job {job_id} {failure}"
                 ))
             })?;
@@ -1731,18 +1835,18 @@ impl<'a> GitHubActionsResolver<'a> {
             } else {
                 "failed"
             };
-            ActionsError(format!(
+            ActionsError::inconsistent(format!(
                 "GitHub Actions signed job-log request {failure} for job {job_id}"
             ))
         })?;
         if response.status().is_redirection() {
-            return Err(ActionsError(format!(
+            return Err(ActionsError::inconsistent(format!(
                 "GitHub Actions signed job-log response redirected for job {job_id} with status {}",
                 response.status()
             )));
         }
         if !response.status().is_success() {
-            return Err(ActionsError(format!(
+            return Err(ActionsError::inconsistent(format!(
                 "GitHub Actions signed job-log response failed for job {job_id} with status {}",
                 response.status()
             )));
@@ -1775,7 +1879,7 @@ impl<'a> GitHubActionsResolver<'a> {
                     } else {
                         "failed"
                     };
-                    ActionsError(format!(
+                    ActionsError::inconsistent(format!(
                         "GitHub Actions signed job-log stream {failure} for job {job_id}"
                     ))
                 })?;
@@ -1799,7 +1903,7 @@ impl<'a> GitHubActionsResolver<'a> {
             bytes.extend_from_slice(&chunk);
         }
         let text = String::from_utf8(bytes).map_err(|_| {
-            ActionsError(format!(
+            ActionsError::inconsistent(format!(
                 "GitHub Actions job log for job {job_id} is not valid UTF-8"
             ))
         })?;
@@ -1828,47 +1932,136 @@ impl<'a> GitHubActionsResolver<'a> {
         }
         selected.reverse();
         if selected.is_empty() {
-            return Err(ActionsError(format!(
+            return Err(ActionsError::inconsistent(format!(
                 "GitHub Actions job log for job {job_id} contained no usable lines"
             )));
         }
         Ok(Arc::new(domain::CiLogExcerpt { lines: selected }))
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn resolve(
+    async fn correlate(
         &mut self,
         check: &GitHubCheckRun,
-    ) -> Result<domain::CiResolution, ActionsError> {
+    ) -> Result<CorrelatedActionsJob, ActionsError> {
         self.remaining()?;
-        let check_id = check.id.ok_or_else(|| {
-            ActionsError("GitHub Actions check run is missing its ID".to_string())
+        let check_id = check.id.filter(|id| *id > 0).ok_or_else(|| {
+            ActionsError::missing("GitHub Actions check run is missing its ID".to_string())
         })?;
         let suite_id = check
             .check_suite
             .as_ref()
             .and_then(|suite| suite.id)
+            .filter(|id| *id > 0)
             .ok_or_else(|| {
-                ActionsError("GitHub Actions check run is missing its check-suite ID".to_string())
+                ActionsError::missing(
+                    "GitHub Actions check run is missing its check-suite ID".to_string(),
+                )
             })?;
-        let run = self.workflow_run(suite_id).await?;
-        let jobs = self.workflow_jobs(&run).await?;
-        let mut matches = Vec::new();
-        for job in jobs.iter() {
-            if self.check_run_id_from_job_url(&job.check_run_url)? == check_id {
-                matches.push(job);
+        let mut run = (*self.workflow_run(suite_id).await?).clone();
+        loop {
+            let jobs = self.workflow_jobs(run.id, run.run_attempt).await?;
+            let mut matching_index = None;
+            for (index, job) in jobs.iter().enumerate() {
+                if self.check_run_id_from_job_url(&job.check_run_url)? == check_id
+                    && matching_index.replace(index).is_some()
+                {
+                    return Err(ActionsError::inconsistent(format!(
+                        "GitHub Actions found multiple jobs for check run {check_id}"
+                    )));
+                }
+            }
+            if let Some(index) = matching_index {
+                return Ok(CorrelatedActionsJob {
+                    run,
+                    jobs,
+                    index,
+                    check_run_id: check_id,
+                });
+            }
+            if run.run_attempt == 1 {
+                return Err(ActionsError::missing(format!(
+                    "GitHub Actions found no job for check run {check_id}"
+                )));
+            }
+            run.run_attempt -= 1;
+        }
+    }
+
+    async fn discover(
+        &mut self,
+        check: &GitHubCheckRun,
+        failure: bool,
+        detail: &mut domain::CiCheckDetail,
+    ) -> domain::GitHubActionsCheck {
+        match self.correlate(check).await {
+            Ok(correlated) => {
+                if failure {
+                    detail.resolution = self
+                        .enrich_failure(&correlated)
+                        .await
+                        .unwrap_or_else(|error| domain::CiResolution::Error { message: error.0 });
+                }
+                correlated.selector()
+            }
+            Err(error) => {
+                if failure {
+                    detail.resolution = domain::CiResolution::Error {
+                        message: error.0.clone(),
+                    };
+                }
+                domain::GitHubActionsCheck::Unavailable {
+                    code: match error.1 {
+                        ActionsErrorKind::NotFound if check.status != "completed" => {
+                            "pending_identity"
+                        }
+                        ActionsErrorKind::NotFound => "identity_unavailable",
+                        ActionsErrorKind::PermissionDenied => "permission_denied",
+                        ActionsErrorKind::RateLimited => "rate_limited",
+                        ActionsErrorKind::RetrievalLimit => "retrieval_limit",
+                        ActionsErrorKind::DownloadFailed => "lookup_failed",
+                        ActionsErrorKind::InconsistentData => "inconsistent_data",
+                    }
+                    .into(),
+                    message: error.0,
+                }
             }
         }
-        if matches.len() != 1 {
-            return Err(ActionsError(format!(
-                "GitHub Actions expected exactly one job for check run {check_id}, found {}",
-                matches.len()
-            )));
-        }
-        let job = matches[0];
+    }
+
+    fn keep_discovery(&mut self, metadata: &domain::GitHubActionsCheck) -> bool {
+        serde_json::to_vec(metadata)
+            .ok()
+            .and_then(|bytes| bytes.len().checked_add(b",\"github_actions\":".len()))
+            .is_some_and(|size| {
+                Self::checked_charge(
+                    &mut self.budget.output_bytes,
+                    size,
+                    self.limits.output_bytes,
+                    "resolved output byte",
+                )
+                .is_ok()
+            })
+    }
+
+    #[cfg(test)]
+    async fn resolve(
+        &mut self,
+        check: &GitHubCheckRun,
+    ) -> Result<domain::CiResolution, ActionsError> {
+        let correlated = self.correlate(check).await?;
+        self.enrich_failure(&correlated).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn enrich_failure(
+        &mut self,
+        correlated: &CorrelatedActionsJob,
+    ) -> Result<domain::CiResolution, ActionsError> {
+        let run = &correlated.run;
+        let job = &correlated.jobs[correlated.index];
         let job_state = job.conclusion.as_deref().unwrap_or("error");
         if !is_failure_state(&parse_status_state(job_state)) {
-            return Err(ActionsError(format!(
+            return Err(ActionsError::inconsistent(format!(
                 "GitHub Actions job {} is not failed or errored",
                 job.id
             )));
@@ -1999,7 +2192,7 @@ fn validate_signed_log_destination(
         || destination.password().is_some()
         || (api.scheme() == "https" && destination.scheme() != "https")
     {
-        return Err(ActionsError(format!(
+        return Err(ActionsError::inconsistent(format!(
             "GitHub Actions job-log destination for job {job_id} failed security validation"
         )));
     }
@@ -2089,6 +2282,7 @@ async fn build_change_request_ci_details(
     let mut details: Vec<_> = legacy_statuses
         .into_iter()
         .map(|status| domain::CiCheckDetail {
+            github_actions: None,
             context: status.context,
             description: status.description,
             state: status.state,
@@ -2096,29 +2290,46 @@ async fn build_change_request_ci_details(
             resolution: domain::CiResolution::Unsupported,
         })
         .collect();
-    let mut resolver = GitHubActionsResolver::new(adapter, repository, sha, credential, limits)?;
+    let mut resolver =
+        GitHubActionsResolver::new(adapter, repository, Some(sha), credential, limits)?;
     details.try_reserve_exact(checks.len()).map_err(|_| {
         ForgeError::InvalidPayload("unable to allocate CI check details".to_string())
     })?;
-    for (check, status) in checks.iter().zip(check_statuses) {
-        let eligible = check.status == "completed"
-            && is_failure_state(&status.state)
-            && check.app.as_ref().and_then(|app| app.slug.as_deref()) == Some("github-actions");
-        let resolution = if eligible {
-            match resolver.resolve(check).await {
-                Ok(resolution) => resolution,
-                Err(error) => domain::CiResolution::Error { message: error.0 },
+    let legacy_count = details.len();
+    details.extend(
+        check_statuses
+            .into_iter()
+            .map(|status| domain::CiCheckDetail {
+                github_actions: None,
+                context: status.context,
+                description: status.description,
+                state: status.state,
+                target_url: status.target_url,
+                resolution: domain::CiResolution::Unsupported,
+            }),
+    );
+    let output = &mut details[legacy_count..];
+    // Preserve failure evidence budgets and ordering before discovery-only lookups.
+    for failure_pass in [true, false] {
+        if !failure_pass {
+            for detail in output.iter_mut() {
+                if let Some(metadata) = detail.github_actions.take() {
+                    detail.github_actions = resolver.keep_discovery(&metadata).then_some(metadata);
+                }
             }
-        } else {
-            domain::CiResolution::Unsupported
-        };
-        details.push(domain::CiCheckDetail {
-            context: status.context,
-            description: status.description,
-            state: status.state,
-            target_url: status.target_url,
-            resolution,
-        });
+        }
+        for (check, detail) in checks.iter().zip(output.iter_mut()) {
+            let failure = check.status == "completed" && is_failure_state(&detail.state);
+            if failure != failure_pass
+                || check.app.as_ref().and_then(|app| app.slug.as_deref()) != Some("github-actions")
+            {
+                continue;
+            }
+            let metadata = resolver.discover(check, failure, detail).await;
+            if failure_pass || resolver.keep_discovery(&metadata) {
+                detail.github_actions = Some(metadata);
+            }
+        }
     }
     Ok(domain::ChangeRequestCiDetails {
         head_sha: sha.to_string(),
@@ -4249,7 +4460,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let resolver = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -4872,15 +5083,8 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             .and(query_param("check_suite_id", "9"))
             .and(query_param("head_sha", "head-sha"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "total_count": 2,
+                "total_count": 1,
                 "workflow_runs": [
-                    {
-                        "id": 99,
-                        "check_suite_id": 9,
-                        "head_sha": "head-sha",
-                        "run_attempt": 1,
-                        "html_url": "https://github.example/actions/runs/100"
-                    },
                     {
                         "id": 100,
                         "check_suite_id": 9,
@@ -5105,7 +5309,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut requests = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5124,7 +5328,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut json = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5142,7 +5346,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut records = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5161,7 +5365,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut steps = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5180,7 +5384,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut downloads = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5199,7 +5403,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut output = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5217,35 +5421,175 @@ rRwzv5g6zr/Xm2UKcduXYVQs
     }
 
     #[tokio::test]
-    async fn ci_details_gates_actions_enrichment_and_reports_missing_ids() {
+    async fn ci_details_keeps_cancelled_job_selector_when_logs_are_unavailable() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/repos/org/repo/commits/head-sha/status"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "sha": "head-sha",
-                "statuses": [],
-                "total_count": 0
+                "sha": "head-sha", "statuses": [], "total_count": 0
             })))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/repos/org/repo/commits/head-sha/check-runs"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "total_count": 4,
-                "check_runs": [
-                    {"id": 1, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}, "conclusion": "success", "name": "success", "status": "completed"},
-                    {"id": 2, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}, "conclusion": null, "name": "pending", "status": "in_progress"},
-                    {"id": 3, "app": {"slug": "external-ci"}, "check_suite": {"id": 1}, "conclusion": "failure", "name": "external", "status": "completed"},
-                    {"app": {"slug": "github-actions"}, "check_suite": {}, "conclusion": "startup_failure", "name": "missing", "status": "completed"}
-                ]
+                "total_count": 1,
+                "check_runs": [{
+                    "id": 42, "check_suite": {"id": 9}, "app": {"slug": "github-actions"},
+                    "name": "build", "status": "completed", "conclusion": "cancelled"
+                }]
             })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/org/repo/actions/runs"))
+            .and(query_param("check_suite_id", "9"))
+            .and(query_param("head_sha", "head-sha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "workflow_runs": [{
+                    "id": 100, "check_suite_id": 9, "run_attempt": 2, "head_sha": "head-sha",
+                    "html_url": "https://github.example/org/repo/actions/runs/100"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/org/repo/actions/runs/100/attempts/2/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "jobs": [{
+                    "id": 77, "run_id": 100, "run_attempt": 2, "head_sha": "head-sha",
+                    "name": "build", "status": "completed", "conclusion": "cancelled",
+                    "check_run_url": format!("{}/repos/org/repo/check-runs/42", server.uri())
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/org/repo/actions/jobs/77/logs"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("provider-body-marker"))
+            .expect(1)
             .mount(&server)
             .await;
 
         let details = adapter(&server.uri())
             .get_change_request_ci_details(&repository(), "head-sha", &credential())
             .await
+            .expect("cancelled check details");
+        assert_eq!(details.state, domain::CommitStatusState::Failure);
+        let [detail] = details.details.as_slice() else {
+            panic!("expected exactly one cancelled check");
+        };
+        assert_eq!(detail.state, domain::CommitStatusState::Error);
+        assert_eq!(
+            detail.github_actions,
+            Some(domain::GitHubActionsCheck::Correlated {
+                run_id: 100,
+                run_attempt: 2,
+                job_id: 77,
+                check_run_id: 42,
+            })
+        );
+        let domain::CiResolution::Error { message } = &detail.resolution else {
+            panic!("cancelled job without retained logs must report an excerpt error");
+        };
+        assert!(message.contains("job-log lookup for job 77"));
+        assert!(message.contains("404"));
+        assert!(!message.contains("provider-body-marker"));
+        assert_eq!(server.received_requests().await.expect("requests").len(), 5);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ci_details_gates_actions_enrichment_and_reports_missing_ids() {
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v3/repos/org/repo/commits/0123456789abcdef0123456789abcdef01234567/status",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": HEAD,
+                "statuses": [],
+                "total_count": 0
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/org/repo/commits/0123456789abcdef0123456789abcdef01234567/check-runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 5,
+                "check_runs": [
+                    {"id": 1, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}, "conclusion": "success", "name": "success", "status": "completed"},
+                    {"id": 2, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}, "conclusion": null, "name": "pending", "status": "in_progress"},
+                    {"id": 3, "app": {"slug": "external-ci"}, "check_suite": {"id": 1}, "conclusion": "failure", "name": "external", "status": "completed"},
+                    {"id": 5, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}, "name": "unassigned", "status": "queued"},
+                    {"app": {"slug": "github-actions"}, "check_suite": {}, "conclusion": "startup_failure", "name": "missing", "status": "completed"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/org/repo/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1, "workflow_runs": [{
+                    "id": 100, "head_sha": HEAD, "run_attempt": 2, "check_suite_id": 1,
+                    "html_url": "https://github.example/org/repo/actions/runs/100"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (attempt, check, job, status, conclusion, times) in [
+            (1, 1, 101, "completed", Some("success"), 1),
+            (2, 2, 102, "in_progress", None, 1),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v3/repos/org/repo/actions/runs/100/attempts/{attempt}/jobs")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": 1, "jobs": [{
+                        "id": job, "run_id": 100, "run_attempt": attempt, "head_sha": HEAD,
+                        "check_run_url": format!("{}/api/v3/repos/Org/Repo/check-runs/{check}", server.uri()),
+                        "status": status, "conclusion": conclusion, "name": "same name"
+                    }]
+                }))).expect(times).mount(&server).await;
+        }
+        let adapter = adapter(&format!("{}/api/v3", server.uri()));
+        let details = adapter
+            .get_change_request_ci_details(&repository(), HEAD, &credential())
+            .await
             .expect("CI details");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .iter()
+                .all(|request| !request.url.path().ends_with("/logs"))
+        );
+        for (index, attempt, job, check) in [(0, 1, 101, 1), (1, 2, 102, 2)] {
+            assert_eq!(
+                details.details[index].github_actions,
+                Some(domain::GitHubActionsCheck::Correlated {
+                    run_id: 100,
+                    run_attempt: attempt,
+                    job_id: job,
+                    check_run_id: check
+                })
+            );
+        }
+        assert!(details.details[2].github_actions.is_none());
+        assert!(matches!(
+            details.details[3].github_actions,
+            Some(domain::GitHubActionsCheck::Unavailable { .. })
+        ));
+
         assert!(matches!(
             details.details[0].resolution,
             domain::CiResolution::Unsupported
@@ -5258,7 +5602,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             details.details[2].resolution,
             domain::CiResolution::Unsupported
         ));
-        let domain::CiResolution::Error { message } = &details.details[3].resolution else {
+        let domain::CiResolution::Error { message } = &details.details[4].resolution else {
             panic!("identified Actions check with missing IDs must be an error")
         };
         assert!(message.contains("missing its ID"));
@@ -5307,7 +5651,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             let mut resolver = GitHubActionsResolver::new(
                 &adapter,
                 &repository,
-                "head-sha",
+                Some("head-sha"),
                 &credential,
                 GitHubActionsResolutionLimits::default(),
             )
@@ -5361,7 +5705,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut resolver = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits {
                 json_page_bytes: 64,
@@ -5394,7 +5738,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut resolver = GitHubActionsResolver::new(
             &json_adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits {
                 json_page_bytes: 64,
@@ -5436,7 +5780,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut resolver = GitHubActionsResolver::new(
             &log_adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits {
                 log_bytes: 64,
@@ -5474,7 +5818,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut resolver = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )
@@ -5540,7 +5884,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut resolver = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits {
                 workflow_jobs: 2,
@@ -5555,29 +5899,91 @@ rRwzv5g6zr/Xm2UKcduXYVQs
             run_attempt: 2,
             html_url: "https://github.example/actions/runs/100".to_string(),
         };
-        let jobs = resolver.workflow_jobs(&run).await.expect("paginated jobs");
+        let jobs = resolver
+            .workflow_jobs(run.id, run.run_attempt)
+            .await
+            .expect("paginated jobs");
         assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(resolver.budget.workflow_jobs, 2);
         assert!(Arc::ptr_eq(
-            &resolver.workflow_jobs(&run).await.expect("cached jobs"),
+            &resolver
+                .workflow_jobs(run.id, run.run_attempt)
+                .await
+                .expect("cached jobs"),
             &jobs
         ));
         assert_eq!(resolver.budget.workflow_jobs, 2);
         assert_eq!(resolver.budget.api_requests, 2);
 
         let error = resolver
-            .workflow_jobs(&GitHubWorkflowRun {
-                id: 200,
-                check_suite_id: 10,
-                head_sha: "head-sha".to_string(),
-                run_attempt: 1,
-                html_url: "https://github.example/actions/runs/200".to_string(),
-            })
+            .workflow_jobs(200, 1)
             .await
             .expect_err("jobs permission error");
         assert!(error.0.contains("Actions: read"));
         assert!(error.0.contains("re-approve"));
         assert!(!error.0.contains("jobs-body-secret"));
+    }
+
+    #[tokio::test]
+    async fn actions_run_lookup_charges_linked_pages_against_the_frozen_allowance() {
+        let server = MockServer::start().await;
+        let endpoint = "/repos/org/repo/actions/runs";
+        for page in [1, 2] {
+            let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 2, "workflow_runs": [{
+                    "id": page, "head_sha": "head-sha", "run_attempt": 1, "check_suite_id": 9,
+                    "html_url": "https://github.example/org/repo/actions/runs/100"
+                }]
+            }));
+            let response = if page == 1 {
+                response.insert_header(
+                    "Link",
+                    format!("<{}{endpoint}?page=2>; rel=\"next\"", server.uri()),
+                )
+            } else {
+                response
+            };
+            Mock::given(path(endpoint))
+                .and(query_param("page", page.to_string()))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let adapter = adapter(&server.uri());
+        let repo = repository();
+        let credential = credential();
+        let limits = GitHubActionsResolutionLimits {
+            workflow_runs: 2,
+            ..Default::default()
+        };
+        let mut resolver =
+            GitHubActionsResolver::new(&adapter, &repo, Some("head-sha"), &credential, limits)
+                .expect("resolver");
+        let error = resolver
+            .workflow_run(9)
+            .await
+            .expect_err("ambiguous complete listing");
+        assert_eq!(error.1, ActionsErrorKind::InconsistentData);
+        assert!(error.0.contains("multiple workflow runs"));
+        assert_eq!(resolver.budget.workflow_runs, 2);
+        assert_eq!(resolver.budget.api_requests, 2);
+        assert!(resolver.workflow_run(9).await.is_err());
+        assert_eq!(resolver.budget.api_requests, 2);
+
+        let mut resolver =
+            GitHubActionsResolver::new(&adapter, &repo, Some("head-sha"), &credential, limits)
+                .expect("resolver");
+        resolver.budget.workflow_runs = 1;
+        assert_eq!(
+            resolver
+                .workflow_run(9)
+                .await
+                .expect_err("remaining allowance")
+                .1,
+            ActionsErrorKind::RetrievalLimit
+        );
+        assert_eq!(resolver.budget.workflow_runs, 2);
+        assert_eq!(resolver.budget.api_requests, 1);
     }
 
     #[tokio::test]
@@ -5627,7 +6033,7 @@ rRwzv5g6zr/Xm2UKcduXYVQs
         let mut resolver = GitHubActionsResolver::new(
             &adapter,
             &repository,
-            "head-sha",
+            Some("head-sha"),
             &credential,
             GitHubActionsResolutionLimits::default(),
         )

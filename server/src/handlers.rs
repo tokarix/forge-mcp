@@ -747,6 +747,7 @@ pub async fn get_pull_ci_details(
                 state: format!("{:?}", d.state).to_lowercase(),
                 target_url: d.target_url,
                 resolution: d.resolution.into(),
+                github_actions: d.github_actions.map(Into::into),
             })
             .collect(),
     };
@@ -3250,6 +3251,7 @@ mod tests {
                 head_sha: sha.to_string(),
                 state: domain::CommitStatusState::Failure,
                 details: vec![domain::CiCheckDetail {
+                    github_actions: None,
                     context: "ci/test".into(),
                     description: "failed".into(),
                     state: domain::CommitStatusState::Failure,
@@ -3926,6 +3928,7 @@ mod tests {
                 head_sha: "abc123".to_string(),
                 state: domain::CommitStatusState::Failure,
                 details: vec![domain::CiCheckDetail {
+                    github_actions: None,
                     context: "ci/test".into(),
                     description: "failed".into(),
                     state: domain::CommitStatusState::Failure,
@@ -8667,6 +8670,7 @@ mod tests {
             head_sha: "abc123".into(),
             state: domain::CommitStatusState::Failure,
             details: vec![domain::CiCheckDetail {
+                github_actions: None,
                 context: "ci/woodpecker".into(),
                 description: "failed".into(),
                 state: domain::CommitStatusState::Failure,

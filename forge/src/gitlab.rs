@@ -1183,6 +1183,7 @@ impl crate::ForgeAdapter for GitLabAdapter {
             .statuses
             .into_iter()
             .map(|status| domain::CiCheckDetail {
+                github_actions: None,
                 context: status.context,
                 description: status.description,
                 state: status.state,
