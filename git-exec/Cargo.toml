@@ -9,5 +9,5 @@ workspace = true
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-tempfile = "3.19"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
