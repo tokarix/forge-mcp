@@ -25,4 +25,4 @@ webpki-roots = "1.0.12"
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["process"] }
 rmcp = { version = "3.13.0", features = ["client", "transport-io"] }
-wiremock = "0.6"
+wiremock = "0.6.5"
