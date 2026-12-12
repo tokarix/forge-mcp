@@ -8,6 +8,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = "0.1.89"
+async-trait = "0.1.92"
 domain = { version = "0.1.0", path = "../domain" }
 thiserror = "2.0.18"
