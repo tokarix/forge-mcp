@@ -23,8 +23,8 @@ tokio-stream = "0.1.19"
 toml = "1.2.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-scalar = { version = "0.3", features = ["axum"] }
+utoipa = { version = "6.0.0", features = ["axum_extras"] }
+utoipa-scalar = { version = "0.4.0", features = ["axum"] }
 webpki-roots = "1.0.12"
 
 [dev-dependencies]
