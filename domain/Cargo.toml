@@ -9,7 +9,7 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
-serde = { version = "1.0.228", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 utoipa = { version = "5", optional = true }
 
