@@ -14,7 +14,7 @@ domain = { version = "0.1.0", path = "../domain" }
 forge = { version = "0.1.0", path = "../forge" }
 git-exec = { version = "0.1.0", path = "../git-exec" }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
-tracing = "0.1"
+tracing = "0.1.44"
 
 [dev-dependencies]
 tempfile = "3.27.0"
