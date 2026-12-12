@@ -20,7 +20,7 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "rt-multi-thread", "time"] }
 tracing = "0.1"
-webpki-roots = "1.0.6"
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["process"] }
