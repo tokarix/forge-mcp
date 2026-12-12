@@ -36,5 +36,5 @@ rmcp = { version = "3.13.0", features = ["client", "transport-io"] }
 tokio = { version = "1.54.2", features = ["io-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 transport = { version = "0.1.0", path = "../transport" }
-urlencoding = "2.1"
+urlencoding = "2.1.3"
 wiremock = "0.6"
