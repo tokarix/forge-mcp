@@ -49,7 +49,7 @@ async fn list(
     mock: &MockServer,
     limits: IssuePaginationLimits,
 ) -> Result<Vec<ChangeRequest>, ForgeError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_ring_provider();
     let adapter = ForgejoAdapter::new(ForgejoConfig {
         base_url: mock.uri(),
         token: Some("default".into()),
@@ -246,7 +246,7 @@ async fn repeated_continuation_on_later_page_and_empty_continuation_fail() {
 async fn github_all_retains_all_lifecycle_states_and_gitlab_rejects_it() {
     use domain::ChangeRequestFilter;
     let mock = MockServer::start().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_ring_provider();
     let repo = RepositoryRef {
         alias: "test".into(),
         forge: domain::ForgeKind::GitHub,

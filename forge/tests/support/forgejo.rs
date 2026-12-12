@@ -145,6 +145,7 @@ pub fn config_from_env() -> Result<Config, String> {
 }
 
 fn build_client(timeout: Duration) -> Result<Client, String> {
+    #[expect(deprecated, reason = "Keep the ring backend without adding aws-lc")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .timeout(timeout)

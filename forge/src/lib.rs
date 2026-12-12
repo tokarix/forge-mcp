@@ -39,6 +39,7 @@ static INSTALL_RING_PROVIDER: Once = Once::new();
 
 fn install_ring_provider() {
     INSTALL_RING_PROVIDER.call_once(|| {
+        #[expect(deprecated, reason = "Keep the ring backend without adding aws-lc")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

@@ -14,6 +14,7 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 fn builder_with_roots(roots: rustls::RootCertStore) -> reqwest::ClientBuilder {
     // Use an explicit provider so standalone clients neither depend on forge
     // adapter initialization nor inherit an unrelated process-wide provider.
+    #[expect(deprecated, reason = "Keep the ring backend without adding aws-lc")]
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

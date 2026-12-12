@@ -14,6 +14,7 @@ fn endpoint() -> (u16, std::thread::JoinHandle<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture");
     let port = listener.local_addr().expect("local address").port();
     let thread = std::thread::spawn(move || {
+        #[expect(deprecated, reason = "Keep the ring backend without adding aws-lc")]
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
