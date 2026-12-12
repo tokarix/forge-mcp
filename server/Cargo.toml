@@ -31,7 +31,7 @@ webpki-roots = "1.0.6"
 hmac = "0.13.0"
 sha2 = "0.11.0"
 async-trait = "0.1.92"
-http-body-util = "0.1.3"
+http-body-util = "0.1.5"
 rmcp = { version = "3.4.0", features = ["client", "transport-io"] }
 tokio = { version = "1.54.2", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
